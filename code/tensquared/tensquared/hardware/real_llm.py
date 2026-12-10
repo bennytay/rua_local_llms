@@ -66,13 +66,13 @@ class VirtualArm:
 class RealScene:
     """Builds the policy's state dict from perception and joint readings."""
 
-    def __init__(self, perceiver: Perceiver, virtual: bool):
-        self.p, self.virtual = perceiver, virtual
+    def __init__(self, perceiver: Perceiver, virtual: bool, guard: SafetyGuard):
+        self.p, self.virtual, self.guard = perceiver, virtual, guard
         self.held = False
         self.obj_override: np.ndarray | None = None   # dry run: where the virtual block was put down
 
     def state(self, q6: np.ndarray, cmd_closed: bool, now: float) -> dict:
-        grip = robot.fk(q6[:5])                                   # metres, grip site
+        grip = self.guard.grip_pos(q6[:5])                        # metres, grip site (real heights)
         tip_cm = grip * 100 - np.array([0, 0, FINGERTIP_BELOW_GRIP * 100])
         obj = self.obj_override if self.obj_override is not None else self.p.estimate("object", now)
         if obj is None:
@@ -138,7 +138,7 @@ def run(emit: Emit, llm_task: str = "place", seconds: float = 90.0, dry_run: boo
     cfg["model"] = model or os.environ.get("TENSQUARED_LLM_MODEL", cfg["model"])
     cfg["mode"] = mode or os.environ.get("TENSQUARED_LLM_MODE", cfg["mode"])
     policy = LLMToolPolicy(cfg, hz, safety=arm.guard)
-    scene = RealScene(perceiver, virtual or dry_run)
+    scene = RealScene(perceiver, virtual or dry_run, arm.guard)
 
     stamp = time.strftime("%Y%m%d-%H%M%S") + ("-dry" if dry_run else "-live")
     out_dir = paths.robot_dir() / "llm_runs"
@@ -197,7 +197,7 @@ def run(emit: Emit, llm_task: str = "place", seconds: float = 90.0, dry_run: boo
                 notes_count[n] = notes_count.get(n, 0) + 1
             write({"event": "step", "t": round(t0, 3), "step": steps, "requested": a, "sent": info["sent"],
                    "measured": measured, "notes": info["notes"],
-                   "tip_cm": SafetyGuard.fingertip_cm(info["sent"][:5]).round(2),
+                   "tip_cm": arm.guard.fingertip_cm(info["sent"][:5]).round(2),
                    "block_cm": None if dets["object"] is None else dets["object"]["cm"],
                    "target_cm": None if dets["target"] is None else dets["target"]["cm"], "holding": s["holding"]})
             if not (dry_run or virtual) and not arm.guard.tracking_ok(info["sent"], measured, t0):
@@ -234,3 +234,44 @@ def run(emit: Emit, llm_task: str = "place", seconds: float = 90.0, dry_run: boo
         res["video"] = str(log_path.with_suffix(".mp4"))
     emit({"type": "result", "stage": "robot-llm", **res})
     return res
+
+
+def touch_table(emit: Emit, touches: int = 3, ask=input) -> float:
+    """Measure the real arm's height offset against the sim model (SO-100 and SO-101 alike).
+
+    Torque is off. Each time, lower the arm by hand until both fingertips rest on the table with the
+    gripper pointing straight down, then press Enter. The sim's forward kinematics should put the
+    fingertips at z = 0; whatever it says instead is the offset, saved to safety.json as z_offset_cm.
+    """
+    import json as _json
+    from dataclasses import asdict
+    from .so101 import Calibration, SO101Arm, load_config
+    rcfg, calib = load_config(), Calibration.load("follower")
+    if not calib.complete:
+        raise RuntimeError("Calibrate the follower arm first: " + ", ".join(calib.missing()))
+    if not rcfg["follower_port"]:
+        raise RuntimeError("Set the follower arm's serial port first (Robot page)")
+    arm = SO101Arm(rcfg["follower_port"], calib)
+    arm.torque(False)
+    zs = []
+    try:
+        for k in range(touches):
+            ask(f"[{k + 1}/{touches}] Fingertips on the table, gripper straight down, at a different spot each time. "
+                "Press Enter.")
+            q = arm.read_state()
+            tilt = float(np.sum(q[1:4]) - np.pi)            # 0 when the hand points straight down
+            tip = robot.fk(q[:5])[2] * 100 - FINGERTIP_BELOW_GRIP * 100
+            zs.append(tip)
+            emit({"type": "log", "msg": f"model fingertip z {tip:.2f} cm (hand tilt {np.degrees(tilt):.0f} deg)"})
+    finally:
+        arm.close()
+    offset = -float(np.mean(zs))
+    spread = float(np.ptp(zs))
+    if abs(offset) > 5 or spread > 1.5:
+        raise RuntimeError(f"Offset {offset:.2f} cm, spread {spread:.2f} cm between touches: too large. Check the "
+                           "calibration's reference pose and joint signs (digital twin), then try again.")
+    lim = SafetyLimits.load()
+    lim.z_offset_cm = round(offset, 2)
+    SafetyLimits.path().write_text(_json.dumps(asdict(lim), indent=2))
+    emit({"type": "result", "stage": "robot-touch-table", "z_offset_cm": lim.z_offset_cm, "spread_cm": round(spread, 2)})
+    return lim.z_offset_cm

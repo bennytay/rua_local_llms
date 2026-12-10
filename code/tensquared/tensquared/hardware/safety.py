@@ -35,6 +35,10 @@ class SafetyLimits:
     max_joint_speed: float = 1.0                     # rad/s for every arm joint
     max_gripper_speed: float = 2.0                   # opening units (0..1) per second
     gripper_range: tuple[float, float] = (0.0, 1.0)  # allowed command, 0 closed .. 1 open
+    # Real arm vs the sim's kinematic model: the real fingertips sit this much higher than forward
+    # kinematics says (shoulder height and jaw length differ a little between the sim, SO-100 and SO-101).
+    # Measured with `cli robot-touch-table`; applied to every height on the real arm.
+    z_offset_cm: float = 0.0
     max_tracking_error: float = 0.35                 # rad; measured vs commanded, sustained -> stop
     tracking_error_s: float = 1.0
 
@@ -86,12 +90,19 @@ class SafetyGuard:
         return p + off, notes
 
     # ---------------------------------------------------------------- joint commands
-    @staticmethod
-    def fingertip_cm(q) -> np.ndarray:
-        """Fingertip point (cm) for 5 arm joint angles, assuming the hand points down."""
+    def fingertip_cm(self, q) -> np.ndarray:
+        """Real fingertip point (cm) for 5 arm joint angles, assuming the hand points down."""
         g = robot.fk(q) * 100
-        g[2] -= FINGERTIP_BELOW_GRIP * 100
+        g[2] += self.limits.z_offset_cm - FINGERTIP_BELOW_GRIP * 100
         return g
+
+    def grip_pos(self, q) -> np.ndarray:
+        """Real grip-site position (m): the sim's forward kinematics plus the measured height offset."""
+        return robot.fk(q) + np.array([0.0, 0.0, self.limits.z_offset_cm / 100])
+
+    def ik_target(self, p_m) -> np.ndarray:
+        """The point to give the sim's IK (m) so the real grip site ends up at p_m."""
+        return np.asarray(p_m, float) - np.array([0.0, 0.0, self.limits.z_offset_cm / 100])
 
     def filter(self, action, ref: np.ndarray, ref_grip: float | None = None) -> tuple[np.ndarray, list[str]]:
         """Make one 6-number command safe to send. `ref` is the last commanded (or measured) arm pose."""

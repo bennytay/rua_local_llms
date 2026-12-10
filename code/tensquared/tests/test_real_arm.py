@@ -156,6 +156,18 @@ def test_dry_run_without_arm():
     print("  final state:", last.replace("\n", " | "))
 
 
+def test_height_offset_round_trip():
+    """A real arm whose fingertips sit 1.8 cm higher than the sim model says (e.g. a taller shoulder)."""
+    from tensquared.sim import robot
+    g = SafetyGuard(SafetyLimits(z_offset_cm=1.8), hz=20)
+    want = np.array([0.18, -0.05, 0.015])                                # grip site, real frame (m)
+    q = robot.ik(g.ik_target(want))
+    assert np.allclose(g.grip_pos(q), want, atol=1e-6)
+    assert abs(g.fingertip_cm(q)[2] - 0.5) < 1e-6                        # fingertips 5 mm above the table
+    # The same joint angles without the correction would put the real fingertips 1.8 cm higher than reported.
+    assert abs(SafetyGuard(SafetyLimits(), hz=20).fingertip_cm(q)[2] - (0.5 - 1.8)) < 1e-6
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

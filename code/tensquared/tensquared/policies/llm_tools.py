@@ -287,7 +287,7 @@ class LLMToolPolicy(Policy):
             p = cm / 100
             # The model doesn't control the wrist: keep the jaws square to a yaw-0 cube, as in training.
             roll = robot.roll_for_yaw(math.atan2(p[1], p[0]), 0.0, math.pi / 2)
-            q, err = self._reachable(p, roll)
+            q, err = self._reachable(p if self.safety is None else self.safety.ik_target(p), roll)
             notes = []
             if not np.allclose(req, cm):
                 where = "the safe workspace" if safe_note else "the workspace"

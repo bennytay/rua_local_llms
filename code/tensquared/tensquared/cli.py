@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         target=(str, "real"), seed=(int, 0))
     add("robot-llm", llm_task=(str, "place"), seconds=(float, 90.0), real=(int, 0), no_arm=(int, 0),
         url=(str, None), model=(str, None), mode=(str, None))
+    add("robot-touch-table", touches=(int, 3))
     a = p.parse_args(argv)
 
     from . import data, pipeline
@@ -104,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
             from .hardware import real_llm
             real_llm.run(emit, a.llm_task, a.seconds, dry_run=not a.real, no_arm=bool(a.no_arm),
                          url=a.url, model=a.model, mode=a.mode)
+        elif a.cmd == "robot-touch-table":
+            from .hardware import real_llm
+            real_llm.touch_table(emit, a.touches)
     except Exception as e:
         emit({"type": "error", "msg": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-3000:]})
         return 1

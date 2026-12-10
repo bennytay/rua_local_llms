@@ -18,6 +18,26 @@ and a dry run (the default) exercises the whole loop with torque off.
 - A flat target in another colour: a sticky note or a square of coloured paper.
 - Even lighting (no strong shadows or glare on the block).
 
+## SO-100 or SO-101
+
+Both work with the same code. They use the same STS3215 servos, IDs 1 to 6, the same bus board
+and the same link lengths: upper arm 11.6 cm and forearm 13.5 cm in both MuJoCo models, matching
+the sim. What differs:
+
+- **Wiring.** The SO-100's joint 3 cable can work loose. The tracking check stops a run if a joint
+  stops following, but check that cable before a live run.
+- **Height.** The shoulder axis and jaw length differ by a few mm between the SO-100, the SO-101
+  and the sim's simplified arm (the sim puts the shoulder axis 10 cm up; the real arms are closer
+  to 12 cm). Top-down, all of this shows up as one height error. Measure it once after calibrating:
+  `.venv/bin/python -m tensquared.cli robot-touch-table`. Torque goes off; rest the fingertips on
+  the table three times, pressing Enter each time. The offset goes to `safety.json`
+  (`z_offset_cm`) and corrects every height on the real arm.
+- **Joint ranges.** The SO-100 has slightly less range on some joints. Calibration records the real
+  range and commands are clamped to it.
+- **Leader gearing.** Only the SO-101 leader arm has mixed gear ratios. It doesn't matter here.
+
+The camera calibration measures from the pan axis, so it doesn't depend on which arm you have.
+
 ## Mac steps: test perception with your camera (no arm needed)
 
 From `code/tensquared`:
@@ -94,6 +114,7 @@ Limits are in `workspace/robot/safety.json` (written with these defaults the fir
 | Joint speed | each step is capped; `move_to` plans are slowed so the cap never has to cut in | 1.0 rad/s (and never above `max_speed` in config.json) |
 | Gripper | command range and rate | 0 to 1, 2 per second; servo torque and current limits as set in `configure_follower` |
 | Tracking | measured joints more than 0.35 rad off the command for 1 s (stall or collision): the run stops and the arm holds where it is | |
+| Height correction | added to every FK height and subtracted from every IK target on the real arm | `z_offset_cm` from `robot-touch-table` |
 | Bad output | non-finite or malformed commands raise before anything is sent | |
 
 The guard sits in `SO101Arm.send`, so it applies to every policy on the real arm (ACT deploys and
