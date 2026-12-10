@@ -88,7 +88,7 @@ Limits are in `workspace/robot/safety.json` (written with these defaults the fir
 
 | Check | Where | Default |
 |---|---|---|
-| Workspace box for the fingertips | every `move_to` is clamped into it (the model is told), and every 20 Hz command whose fingertips would leave it is refused (arm holds) | x 5 to 32 cm, y -25 to 25 cm, z 0.3 to 25 cm, 8 to 32 cm from the pan axis |
+| Workspace box for the fingertips | every `move_to` is clamped into it (the model is told), and every 20 Hz command whose fingertips would leave it is refused (arm holds) | x 5 to 32 cm, y -25 to 25 cm, z 0.3 to 30 cm, 8 to 32 cm from the pan axis |
 | Table | a command putting the fingertips below the floor is refused | 3 mm above the table |
 | Joint limits | clamped | the range recorded at calibration, inside the sim's limits |
 | Joint speed | each step is capped; `move_to` plans are slowed so the cap never has to cut in | 1.0 rad/s (and never above `max_speed` in config.json) |

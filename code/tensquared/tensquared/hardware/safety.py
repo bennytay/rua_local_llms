@@ -29,7 +29,7 @@ class SafetyLimits:
     # Workspace box for the fingertips, robot frame (cm): +x forward, +y left, z up from the table.
     x_cm: tuple[float, float] = (5.0, 32.0)
     y_cm: tuple[float, float] = (-25.0, 25.0)
-    z_cm: tuple[float, float] = (0.3, 25.0)         # fingertip floor 3 mm above the table
+    z_cm: tuple[float, float] = (0.3, 30.0)         # fingertip floor 3 mm above the table
     min_radius_cm: float = 8.0                       # keep out of the base column
     max_radius_cm: float = 32.0
     max_joint_speed: float = 1.0                     # rad/s for every arm joint
