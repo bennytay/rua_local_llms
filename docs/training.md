@@ -104,8 +104,16 @@ calibration run).
    done
    ```
 
-   Each run lands in a private HF repo `<you>/rua-<model>` with `run_meta.json`. Report time per
-   turn and success with the eval harness (`scripts/eval_all.py`) on the merged models.
+   Each run lands in a private HF repo `<you>/rua-<model>` with `run_meta.json`. Then report
+   success and time per turn with the eval harness (PR 3), on the same box:
+
+   ```bash
+   # family: qwen2.5 (also qwen3-0.6b), qwen3.5, lfm2.5, functiongemma
+   python scripts/eval_all.py --models $WORK/runs/qwen3.5-0.8b/final_hf --family qwen3.5 \
+     --label qwen3.5-0.8b-sft-grpo --serve vllm --tasks all --seeds 5
+   ```
+
+   Results land in `results/<run_id>/<label>.jsonl`, which the analysis notebook reads.
 5. **Stop the pod** when the loop ends; the volume keeps checkpoints if you need them.
 
 **flash-attn.** It has no PyPI wheels. Without it the runs use plain padding (same results,
