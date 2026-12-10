@@ -26,8 +26,9 @@ chat template differ (`configs/<model>.yaml`; shared settings in `configs/base.y
   sequences would let its short convolutions see across sequence borders. Not yet run; if it
   fails, run `configs/qwen3-0.6b.yaml` instead and say so in the results.
 - **FunctionGemma 270M:** Gemma 3 architecture, supported by verl and vLLM. Its tool-call format
-  has no verl parser, so `so101_rl.verl_parsers` adds one. Its chat template's handling of tool
-  results is the least certain part; `scripts/preflight.py` checks it on the box in a minute.
+  has no verl parser, so `so101_rl.verl_parsers` adds one. Its chat template also needs the tool's
+  name in every tool result, which verl leaves out; `so101_rl.function_gemma` adds it for SFT and
+  GRPO. Not yet trained on a GPU: preflight checks the SFT side only, so do a short GRPO run first.
 - verl 0.9 deprecated the v0 trainer that `so101_rl.train` hooks for per-task metrics and videos.
   It is still there, so GRPO runs with `trainer.use_v1=False`.
 

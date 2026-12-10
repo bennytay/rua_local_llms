@@ -189,6 +189,19 @@ def test_clean_episode_has_no_format_errors():
     assert rec["n_format_errors"] == 0 and rec["native_format"] is True
 
 
+def test_functiongemma_tool_results_name_the_tool():
+    """Its chat template refuses a tool result without a name, also when the server parses the calls."""
+    srv, url = fake_openai.serve("structured")
+    try:
+        model = "google/functiongemma-270m-it"
+        rec = asyncio.run(run_episode(OpenAIChatPolicy(model, url), model_info(model, base_url=url), "reach", 1_000_000, "t"))
+        assert rec["error"] is None
+        results = [m for m in srv.RequestHandlerClass.requests[1]["messages"] if m["role"] == "tool"]
+        assert [m["name"] for m in results] == ["move_to"]
+    finally:
+        srv.shutdown()
+
+
 def test_mlx_server_keeps_bad_calls():
     f = mlx_server.TolerantToolCallFormatter(lambda text, tools: json.loads(text), None, streaming=True)
     calls = f(['{"name": "close_gripper"}', '{"name": "move_to", ', "[1]", '{"name": "move_to", "arguments": {"x": 1}}'])

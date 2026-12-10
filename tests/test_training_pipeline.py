@@ -96,6 +96,66 @@ def test_functiongemma_round_trip():
     assert [(c.name, c.args) for c in calls] == [(c.name, c.args) for c in CALLS] and bad == 0
 
 
+# ---- FunctionGemma tool results (needs its gated tokenizer, e.g. after a Mac run) ---------------
+
+
+@pytest.fixture(scope="module")
+def fg_tok():
+    transformers = pytest.importorskip("transformers")
+    try:
+        return transformers.AutoTokenizer.from_pretrained("google/functiongemma-270m-it", local_files_only=True)
+    except Exception:
+        pytest.skip("FunctionGemma tokenizer not downloaded")
+
+
+def _fg_conversation():
+    from make_teacher_data import Recorder
+    from so101_rl.sim.env import SO101Env
+
+    rec = Recorder(SO101Env("lift", 2_000_000))
+    rec.turn([("open_gripper", {}), ("move_to", {"x": 20.0, "y": 1.5, "z": 6.0})])
+    rec.turn([("close_gripper", {})])
+    rec.finish("Done.")
+    return rec.messages
+
+
+def test_functiongemma_sft_example(fg_tok):
+    from so101_rl.function_gemma import is_function_gemma, sft_example
+    from so101_rl.prompts import TOOL_SCHEMAS
+
+    assert is_function_gemma(fg_tok)
+    msgs = _fg_conversation()
+    ids, mask = sft_example(fg_tok, msgs, TOOL_SCHEMAS)
+    assert len(ids) == len(mask)
+    assert fg_tok.decode(ids) == fg_tok.apply_chat_template(msgs, tools=TOOL_SCHEMAS, tokenize=False)
+    trained = fg_tok.decode([i for i, m in zip(ids, mask) if m])
+    assert trained == (
+        "<start_function_call>call:open_gripper{}<end_function_call>"
+        "<start_function_call>call:move_to{x:20.0,y:1.5,z:6.0}<end_function_call><start_function_response>"
+        "<start_function_call>call:close_gripper{}<end_function_call><start_function_response>"
+        "Done.<end_of_turn>\n"
+    )
+
+
+def test_functiongemma_rollout_tokens_match_template(fg_tok):
+    """GRPO appends tool results to the rollout; the result must equal rendering the conversation."""
+    from so101_rl.function_gemma import tool_result_ids
+    from so101_rl.prompts import TOOL_SCHEMAS
+
+    msgs = _fg_conversation()
+
+    def ids(n):
+        text = fg_tok.apply_chat_template(msgs[:n], tools=TOOL_SCHEMAS, tokenize=False)
+        return fg_tok.encode(text, add_special_tokens=False)
+
+    names = [c["function"]["name"] for c in msgs[2]["tool_calls"]]
+    contents = [m["content"] for m in msgs[3:5]]
+    before = ids(3)  # ends with <start_function_response>, where the model stops
+    assert before + tool_result_ids(fg_tok, names, contents, before[-1]) == ids(5)
+    # without the stop token, the opening tag is added
+    assert before[:-1] + tool_result_ids(fg_tok, names, contents, before[-2]) == ids(5)
+
+
 # ---- teacher data ------------------------------------------------------------------------------
 
 

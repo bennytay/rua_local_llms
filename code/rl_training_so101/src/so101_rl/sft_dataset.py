@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 
+import torch
 from verl.utils.dataset.multiturn_sft_dataset import MultiTurnSFTDataset
+
+from .function_gemma import is_function_gemma, sft_example
 
 
 def _decode(v):
@@ -32,3 +35,21 @@ class JsonMessagesSFTDataset(MultiTurnSFTDataset):
         example = dict(example)
         example[self.messages_key] = _decode(example[self.messages_key])
         return super()._build_messages(example)
+
+    def __getitem__(self, item):
+        if not is_function_gemma(self.tokenizer):
+            return super().__getitem__(item)
+        if self.pad_mode != "no_padding":
+            raise ValueError("FunctionGemma SFT needs data.pad_mode=no_padding")
+        messages = self._build_messages(self.dataframe.iloc[item].to_dict())
+        tools = self.tools[item] if self.tools is not None else None
+        ids, mask = sft_example(self.tokenizer, messages, tools, **self.apply_chat_template_kwargs)
+        if len(ids) > self.max_length:
+            if self.truncation == "error":
+                raise ValueError(f"sequence_length={len(ids)} is larger than self.max_length={self.max_length}")
+            ids, mask = ids[: self.max_length], mask[: self.max_length]
+        return {
+            "input_ids": torch.tensor(ids, dtype=torch.long),
+            "position_ids": torch.arange(len(ids), dtype=torch.long),
+            "loss_mask": torch.tensor(mask, dtype=torch.long),
+        }
