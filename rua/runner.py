@@ -211,7 +211,10 @@ async def run_episode(policy, info: ModelInfo, task: str, seed: int, run_id: str
                 msgs.append({"role": "assistant", "content": turn.raw})
                 ids = [f"call_{t}_{k}" for k in range(len(turn.calls))]
             for k, (call, obs) in enumerate(zip(turn.calls, results)):
-                msgs.append({"role": "tool", "tool_call_id": ids[k], "name": call.name, "content": obs})
+                tool_msg = {"role": "tool", "tool_call_id": ids[k], "content": obs}
+                if not turn.structured:
+                    tool_msg["name"] = call.name  # some templates (FunctionGemma) render the function name
+                msgs.append(tool_msg)
             if env.done or env.num_actions >= max_actions:
                 end_reason = "action_budget"
                 break
