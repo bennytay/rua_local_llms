@@ -62,6 +62,16 @@ class Handler(BaseHTTPRequestHandler):
                   "function": {"name": "move_to", "arguments": json.dumps({"x": x, "y": y, "z": z + 5})}}
             send({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [tc]}, "finish_reason": None}]})
             finish = "tool_calls"
+        elif n_asst == 0 and self.family == "bad_calls":  # what scripts/mlx_server.py sends
+            fns = [{"name": "open_gripper", "arguments": "{}", "format_error": "missing_arguments"},
+                   {"name": "__malformed__", "arguments": '{"name": "move_to", ', "format_error": "unparseable"}]
+            for i, fn in enumerate(fns):
+                tc = {"index": i, "id": f"call_{i}", "type": "function", "function": fn}
+                send({**base, "choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": None}]})
+            finish = "tool_calls"
+        elif n_asst == 0 and self.family == "cut_off":  # the server dies mid-reply
+            send({**base, "choices": [{"index": 0, "delta": {"content": "Moving."}, "finish_reason": None}]})
+            return
         else:
             text = render_call(self.family, x, y, round(z + 5, 1)) if n_asst == 0 else "I am done."
             for i in range(0, len(text), 7):

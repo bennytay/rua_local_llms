@@ -60,9 +60,8 @@ def machine() -> dict:
 
 def start_server(backend: str, model: str, family: str, port: int, log: Path) -> subprocess.Popen:
     if backend == "mlx":
-        exe = shutil.which("mlx_lm.server")
-        cmd = [exe, "--model", model, "--port", str(port)] if exe else \
-            [sys.executable, "-m", "mlx_lm.server", "--model", model, "--port", str(port)]
+        # our wrapper: the stock server loses badly formed tool calls
+        cmd = [sys.executable, str(ROOT / "scripts" / "mlx_server.py"), "--model", model, "--port", str(port)]
         kwargs = get_family(family).extra_body.get("chat_template_kwargs")
         if kwargs:
             help_text = subprocess.run(cmd[:-4] + ["--help"], capture_output=True, text=True).stdout
@@ -136,7 +135,7 @@ def main() -> None:
                 "errors": sum(r["error"] is not None for r in recs),
                 "native_format": sum(bool(r["native_format"]) for r in recs if r["native_format"] is not None),
                 "with_calls": sum(r["native_format"] is not None for r in recs),
-                "malformed_per_ep": st.mean(r["n_malformed"] for r in recs) if recs else None,
+                "format_errors_per_ep": st.mean(r.get("n_format_errors", r["n_malformed"]) for r in recs) if recs else None,
             })
             print(rows[-1], flush=True)
         except Exception as e:
@@ -150,7 +149,7 @@ def main() -> None:
 
     f = lambda v, d=2: "-" if v is None else f"{v:.{d}f}"  # noqa: E731
     lines = [f"Machine: {mach.get('chip', mach['machine'])}, {int(mach.get('mem_bytes', 0)) / 2**30:.0f} GB, backend {args.backend}", "",
-             "| model | size (B) | episodes | success | time/turn p50 (s) | p90 (s) | TTFT p50 (s) | out tok/turn | tok/s | s/episode | native format | malformed/ep |",
+             "| model | size (B) | episodes | success | time/turn p50 (s) | p90 (s) | TTFT p50 (s) | out tok/turn | tok/s | s/episode | native format | format errors/ep |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if "error" in r:
@@ -158,7 +157,7 @@ def main() -> None:
             continue
         lines.append(f"| {r['label']} | {r['size_b']} | {r['episodes']} | {r['success']:.0%} | {f(r['turn_p50_s'])} | "
                      f"{f(r['turn_p90_s'])} | {f(r['ttft_p50_s'])} | {f(r['out_tok_per_turn'], 0)} | {f(r['tok_per_s'], 1)} | "
-                     f"{f(r['episode_s_mean'], 1)} | {r['native_format']}/{r['with_calls']} | {f(r['malformed_per_ep'])} |")
+                     f"{f(r['episode_s_mean'], 1)} | {r['native_format']}/{r['with_calls']} | {f(r['format_errors_per_ep'])} |")
     text = "\n".join(lines)
     (args.out / "summary.md").write_text(text + "\n")
     (args.out / "summary.json").write_text(json.dumps({"machine": mach, "rows": rows}, indent=2))

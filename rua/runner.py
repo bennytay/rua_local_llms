@@ -42,6 +42,12 @@ class Turn:
     completion_tokens: int | None = None
     finish_reason: str | None = None
     structured: list[dict] | None = None  # server tool_calls, OpenAI format
+    missing_args: int = 0  # calls the server passed on with no arguments (scripts/mlx_server.py)
+    cut_off: bool = False  # the stream ended without a finish_reason, e.g. the server crashed
+
+    @property
+    def format_errors(self) -> int:
+        return sum(c.malformed for c in self.calls) + self.missing_args + self.cut_off
 
 
 # ---------------------------------------------------------------------------- policies
@@ -85,6 +91,7 @@ class OpenAIChatPolicy:
         stream = await self.client.chat.completions.create(**self._kwargs(messages))
         text, ttft, usage, finish = [], None, None, None
         tc: dict[int, dict] = {}
+        missing_args = 0
         async for chunk in stream:
             if chunk.usage is not None:
                 usage = chunk.usage
@@ -105,6 +112,8 @@ class OpenAIChatPolicy:
                     slot["name"] += t.function.name
                 if t.function and t.function.arguments:
                     slot["arguments"] += t.function.arguments
+                if t.function and getattr(t.function, "format_error", None) == "missing_arguments":
+                    missing_args += 1
             finish = ch.finish_reason or finish
         turn_s = time.perf_counter() - t0
         raw = "".join(text)
@@ -112,13 +121,18 @@ class OpenAIChatPolicy:
             calls, structured = [], []
             for i in sorted(tc):
                 s = tc[i]
+                arguments = s["arguments"] or "{}"
                 try:
-                    args = json.loads(s["arguments"] or "{}")
+                    args = json.loads(arguments)
+                    if s["name"] == "__malformed__":
+                        raise ValueError
                     calls.append(ToolCall(s["name"], args if isinstance(args, dict) else {}))
-                except json.JSONDecodeError:
+                except ValueError:
                     calls.append(ToolCall("__malformed__", {}, malformed=True))
+                    raw += f"\n[malformed call] {arguments}"
+                    arguments = "{}"  # goes back to the server as history, so it must be valid JSON
                 structured.append({"id": s["id"] or f"call_{i}", "type": "function",
-                                   "function": {"name": s["name"], "arguments": s["arguments"] or "{}"}})
+                                   "function": {"name": s["name"], "arguments": arguments}})
             content, fmt = raw, "structured"
         else:
             content, calls, fmt = self.family.parse_with_content(raw)
@@ -126,7 +140,8 @@ class OpenAIChatPolicy:
         return Turn(raw=raw, calls=calls, fmt=fmt, turn_s=turn_s, ttft_s=ttft,
                     prompt_tokens=getattr(usage, "prompt_tokens", None),
                     completion_tokens=getattr(usage, "completion_tokens", None),
-                    finish_reason=finish, structured=structured)
+                    finish_reason=finish, structured=structured,
+                    missing_args=missing_args, cut_off=finish is None)
 
 
 class PlanPolicy:
@@ -188,7 +203,8 @@ async def run_episode(policy, info: ModelInfo, task: str, seed: int, run_id: str
             turn = await policy.step(msgs)
             turns.append(turn)
             if not turn.calls:
-                end_reason = "max_tokens" if turn.finish_reason == "length" else "said_done"
+                end_reason = ("cut_off" if turn.cut_off else
+                              "max_tokens" if turn.finish_reason == "length" else "said_done")
                 break
             results = []
             for k, call in enumerate(turn.calls):
@@ -243,8 +259,11 @@ async def run_episode(policy, info: ModelInfo, task: str, seed: int, run_id: str
         "n_actions": env.num_actions,
         "n_invalid": env.num_invalid,
         "n_malformed": sum(c.malformed for x in turns for c in x.calls),
+        "n_format_errors": sum(x.format_errors for x in turns),
         "formats": {f: fmts.count(f) for f in set(fmts)},
-        "native_format": all(f in (native, "structured", "scripted") for f in fmts) if fmts else None,
+        "native_format": (all(f in (native, "structured", "scripted") for f in fmts)
+                          and not any(x.format_errors for x in turns)
+                          if fmts or any(x.format_errors for x in turns) else None),
         "time_per_turn_s": (sum(llm_turns) / len(llm_turns)) if llm_turns else None,
         "turn_times_s": [round(x.turn_s, 4) for x in turns],
         "ttft_s": [None if x.ttft_s is None else round(x.ttft_s, 4) for x in turns],
@@ -331,7 +350,7 @@ def summarize(recs: list[dict]) -> dict:
                 "episodes": len(rs),
                 "success": sum(r["success"] for r in rs) / len(rs),
                 "time_per_turn_p50_s": st.median(tpts) if tpts else None,
-                "malformed_per_ep": sum(r["n_malformed"] for r in rs) / len(rs),
+                "format_errors_per_ep": sum(r.get("n_format_errors", r["n_malformed"]) for r in rs) / len(rs),
                 "errors": sum(r["error"] is not None for r in rs),
             }
         rows[label] = row

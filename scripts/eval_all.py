@@ -156,14 +156,14 @@ def main() -> None:
     all_recs = [r for r in all_recs if r["task"] in tasks and r["seed"] in seeds]
     table = summarize(all_recs)
     (out_dir / "summary.json").write_text(json.dumps(table, indent=2))
-    print("\n| model | split | episodes | success | time/turn p50 (s) | malformed/ep | native format | errors |")
+    print("\n| model | split | episodes | success | time/turn p50 (s) | format errors/ep | native format | errors |")
     print("|---|---|---|---|---|---|---|---|")
     for label, by in table.items():
         recs = [r for r in all_recs if r["label"] == label]
         nat = [r["native_format"] for r in recs if r["native_format"] is not None]
         for split, s in by.items():
             tpt = "-" if s["time_per_turn_p50_s"] is None else f"{s['time_per_turn_p50_s']:.3f}"
-            print(f"| {label} | {split} | {s['episodes']} | {s['success']:.0%} | {tpt} | {s['malformed_per_ep']:.2f} "
+            print(f"| {label} | {split} | {s['episodes']} | {s['success']:.0%} | {tpt} | {s['format_errors_per_ep']:.2f} "
                   f"| {sum(nat)}/{len(nat)} | {s['errors']} |")
 
 

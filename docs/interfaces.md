@@ -58,6 +58,7 @@ One line per episode, appended as each finishes (re-running resumes):
 | task, kind, split, group, seed, instruction | what was asked |
 | success, score, outcome | sim result (`outcome` = `SO101Env.reward()` info) |
 | turns, n_actions, n_invalid, n_malformed | episode shape |
+| n_format_errors | malformed calls + calls with no arguments + replies cut off mid-stream |
 | formats, native_format | which parser matched per turn; false = format breakage |
 | time_per_turn_s | mean LLM request latency per turn (request sent -> response complete) |
 | turn_times_s, ttft_s, prompt_tokens, completion_tokens | per turn |
