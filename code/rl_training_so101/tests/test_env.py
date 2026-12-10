@@ -88,3 +88,23 @@ def test_render_recording_from_worker_threads(model):
         return await asyncio.gather(*(episode(s) for s in range(4)))
 
     assert all(len(frames) > 2 for frames in asyncio.run(main()))
+
+
+def test_place_needs_release(model):
+    """Pressing the cube onto the disc with a closed gripper must not count as placed."""
+    for seed in range(5):
+        env = SO101Env("place", seed=seed, model=model)
+        cx, cy, _ = env.cube_pos * 100
+        tx, ty, _ = env.target_pos * 100
+        for x, y, z in [(cx, cy, 6), (cx, cy, 1.5)]:
+            env.move_to(x, y, z)
+        env.close_gripper()
+        for x, y, z in [(cx, cy, 8), (tx, ty, 8), (tx, ty, 1.0)]:
+            env.move_to(x, y, z)
+        if env._place_dist() < 0.03 and env.cube_pos[2] < 0.02:
+            assert env.gripper_closed and not env.success()
+            env.open_gripper()
+            env.move_to(tx, ty, 6)
+            assert env.success()
+            return
+    pytest.skip("no seed put the cube on the disc while still gripped")

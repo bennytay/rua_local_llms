@@ -1,0 +1,157 @@
+"""Task registry: the train tasks the models are trained on and the held-out tasks that test
+generalisation. No mujoco import here; rua.env builds the scenes.
+
+Train tasks are exactly the SO101Env tasks (same spawn region, objects and instruction text), so
+GRPO data from so101_rl and these evals agree. Held-out tasks change one thing each:
+
+  group      what changes                             tasks
+  position   objects at new angles to the side     reach_side, lift_side, place_side
+  wording    instruction reworded, same scene          reach_reworded, lift_reworded, place_reworded
+  skill      new skill composed of known motions       stack
+  shape      object is not the 3 cm cube               lift_cylinder, place_cylinder,
+                                                       lift_small_block, place_small_block
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+CUBE_HALF = 0.015  # m, the train cube
+
+# Train spawn region, polar around the base (m, rad). Same as so101_rl.sim.env.
+SPAWN_R = (0.16, 0.26)
+SPAWN_THETA = (-0.9, 0.9)
+# Held-out "side" region: same radius, but at angles never seen in training (|theta| 0.95-1.25 rad,
+# i.e. 54-72 degrees to either side). Going further out than 26 cm instead is not reliably
+# reachable top-down (scripted expert drops to ~70%), so new angles it is.
+SIDE_R = SPAWN_R
+SIDE_THETA = (0.95, 1.25)  # a positive low bound means "this magnitude, random side"
+
+
+@dataclass(frozen=True)
+class Obj:
+    label: str  # "red cube": used in the state text and instructions
+    shape: str = "box"  # box | cylinder
+    size: tuple = (CUBE_HALF, CUBE_HALF, CUBE_HALF)  # box half sizes, or (radius, half height)
+    rgba: tuple = (0.9, 0.15, 0.15, 1)
+    mass: float = 0.03
+
+    @property
+    def half_height(self) -> float:
+        return self.size[2] if self.shape == "box" else self.size[1]
+
+    @property
+    def width_cm(self) -> float:
+        return 200 * self.size[0]
+
+    @property
+    def is_train_cube(self) -> bool:
+        return self.label == "red cube" and self.shape == "box" and self.size == (CUBE_HALF,) * 3
+
+
+RED_CUBE = Obj("red cube")
+BLUE_CUBE = Obj("blue cube", rgba=(0.15, 0.3, 0.9, 1))
+RED_CYLINDER = Obj("red cylinder", shape="cylinder", size=(0.013, 0.02), mass=0.03)
+RED_SMALL_BLOCK = Obj("small red block", size=(0.01, 0.01, 0.01), mass=0.015)
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    name: str
+    kind: str  # reach | lift | place | stack
+    split: str  # train | held_out
+    group: str  # train | position | wording | skill | shape
+    instructions: tuple[str, ...]  # picked by seed % len
+    objects: tuple[Obj, ...] = (RED_CUBE,)  # objects[0] is the one to manipulate
+    spawn_r: tuple = SPAWN_R
+    spawn_theta: tuple = SPAWN_THETA
+    meta: dict = field(default_factory=dict)
+
+    def instruction(self, seed: int) -> str:
+        return self.instructions[seed % len(self.instructions)]
+
+    @property
+    def has_disc(self) -> bool:
+        return self.kind == "place"
+
+
+LIFT_CM = 5
+
+REACH = "Move the gripper so it is 5 cm directly above the red cube, then say you are done."
+LIFT = f"Pick up the red cube and lift it until its z is at least {LIFT_CM} cm, then say you are done."
+PLACE = "Pick up the red cube and place it on the green target disc, release it, then say you are done."
+
+
+def _lift(obj: str) -> str:
+    return f"Pick up the {obj} and lift it until its z is at least {LIFT_CM} cm, then say you are done."
+
+
+def _place(obj: str) -> str:
+    return f"Pick up the {obj} and place it on the green target disc, release it, then say you are done."
+
+
+_TASKS = [
+    # ---------------------------------------------------------------- train (== SO101Env)
+    TaskSpec("reach", "reach", "train", "train", (REACH,)),
+    TaskSpec("lift", "lift", "train", "train", (LIFT,)),
+    TaskSpec("place", "place", "train", "train", (PLACE,)),
+    # -------------------------------------------------------------- held out: position
+    TaskSpec("reach_side", "reach", "held_out", "position", (REACH,), spawn_r=SIDE_R, spawn_theta=SIDE_THETA),
+    TaskSpec("lift_side", "lift", "held_out", "position", (LIFT,), spawn_r=SIDE_R, spawn_theta=SIDE_THETA),
+    TaskSpec("place_side", "place", "held_out", "position", (PLACE,), spawn_r=SIDE_R, spawn_theta=SIDE_THETA),
+    # --------------------------------------------------------------- held out: wording
+    TaskSpec("reach_reworded", "reach", "held_out", "wording", (
+        "Hover the gripper 5 cm over the red cube and tell me when you're there.",
+        "Position the fingertips directly above the red block, 5 cm higher than its centre. Reply when finished.",
+        "I want the gripper parked right over the red cube with a 5 cm gap. Let me know once it is.",
+    )),
+    TaskSpec("lift_reworded", "lift", "held_out", "wording", (
+        "Grab the red block and raise it so its centre is 5 cm or more above the table. Say when done.",
+        "Lift the red cube off the table to a height of at least 5 cm and keep holding it. Report when finished.",
+        "Can you pick the red cube up and hold it at z >= 5 cm? Tell me once it's up.",
+    )),
+    TaskSpec("place_reworded", "place", "held_out", "wording", (
+        "Move the red block onto the green disc and let go of it. Say when you're done.",
+        "Put the red cube down on the green target and open the gripper to release it. Report when finished.",
+        "The red cube belongs on the green circle. Carry it there, drop it gently and tell me when it's done.",
+    )),
+    # ----------------------------------------------------------------- held out: skill
+    TaskSpec("stack", "stack", "held_out", "skill", (
+        "Stack the red cube on top of the blue cube, release it, then say you are done.",
+    ), objects=(RED_CUBE, BLUE_CUBE)),
+    # ----------------------------------------------------------------- held out: shape
+    TaskSpec("lift_cylinder", "lift", "held_out", "shape", (_lift("red cylinder"),), objects=(RED_CYLINDER,)),
+    TaskSpec("place_cylinder", "place", "held_out", "shape", (_place("red cylinder"),), objects=(RED_CYLINDER,)),
+    TaskSpec("lift_small_block", "lift", "held_out", "shape", (_lift("small red block"),), objects=(RED_SMALL_BLOCK,)),
+    TaskSpec("place_small_block", "place", "held_out", "shape", (_place("small red block"),), objects=(RED_SMALL_BLOCK,)),
+]
+
+TASKS: dict[str, TaskSpec] = {t.name: t for t in _TASKS}
+
+
+def train_tasks() -> list[str]:
+    return [n for n, t in TASKS.items() if t.split == "train"]
+
+
+def held_out_tasks() -> list[str]:
+    return [n for n, t in TASKS.items() if t.split == "held_out"]
+
+
+def resolve(selection: str) -> list[str]:
+    """'all' | 'train' | 'held_out' | comma list of task names / groups."""
+    out = []
+    for part in selection.split(","):
+        part = part.strip()
+        if part == "all":
+            out += list(TASKS)
+        elif part == "train":
+            out += train_tasks()
+        elif part in ("held_out", "heldout"):
+            out += held_out_tasks()
+        elif part in TASKS:
+            out.append(part)
+        elif any(t.group == part for t in TASKS.values()):
+            out += [n for n, t in TASKS.items() if t.group == part]
+        else:
+            raise KeyError(f"unknown task or group {part!r}; tasks: {list(TASKS)}")
+    return list(dict.fromkeys(out))
