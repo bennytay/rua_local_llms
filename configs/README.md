@@ -1,10 +1,15 @@
-One YAML file per run. Example: `qwen2.5-1.5b_seed0.yaml`.
+One YAML file per run. `base.yaml` holds everything the runs share (tasks, teacher data, SFT and
+GRPO hyperparameters); a model file sets `base: base.yaml` and only what is about the model.
 
 ```yaml
-run_id: qwen2.5-1.5b_seed0
-model: Qwen/Qwen2.5-1.5B-Instruct
-seed: 0
-tasks: [reach, lift, place]
-held_out_tasks: []
-rl_steps: 60
+base: base.yaml
+run_id: qwen3.5-0.8b
+model: Qwen/Qwen3.5-0.8B
+params_b: 0.8
+tool_format: qwen3_coder          # verl parser: hermes, qwen3_coder, rua_lfm2, rua_functiongemma
+use_remove_padding: true
+chat_template_kwargs: {enable_thinking: false}
 ```
+
+Run one with `bash scripts/train_h100.sh configs/<run>.yaml`; see `docs/training.md`.
+`python scripts/sweep.py show configs/<run>.yaml` prints the resolved config.

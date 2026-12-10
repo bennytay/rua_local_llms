@@ -24,7 +24,15 @@ import hydra
 import numpy as np
 import ray
 from verl.experimental.reward_loop import migrate_legacy_reward_impl
-from verl.trainer.main_ppo import TaskRunner, run_ppo
+from verl.trainer.main_ppo import run_ppo
+
+try:  # verl 0.9 moved the legacy (v0) trainer, which these hooks patch, to main_ppo_v0
+    from verl.trainer.main_ppo_v0 import TaskRunner
+except ImportError:  # verl 0.8
+    from verl.trainer.main_ppo import TaskRunner
+# verl 0.9 declares TaskRunner as a Ray actor, and Ray actor classes can't be subclassed: take the
+# plain class underneath (we wrap our subclass in ray.remote ourselves, below).
+TaskRunner = getattr(TaskRunner, "__ray_actor_class__", TaskRunner)
 from verl.utils.device import auto_set_device
 
 from .sim.env import TASKS

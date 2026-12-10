@@ -1,0 +1,9 @@
+# Qwen3.5 small: hybrid Gated DeltaNet + attention, multimodal checkpoint used text-only.
+# Needs vLLM >= 0.17 (so verl 0.9); verl 0.9 patches Qwen3.5 for remove-padding training.
+base: base.yaml
+run_id: qwen3.5-0.8b
+model: Qwen/Qwen3.5-0.8B
+params_b: 0.8
+tool_format: qwen3_coder              # verl built-in parser for <function=...><parameter=...>
+use_remove_padding: true
+chat_template_kwargs: {enable_thinking: false}   # a waypoint planner should answer, not think

@@ -1,0 +1,9 @@
+# Google FunctionGemma 270M (Gemma 3 text, tuned for function calling). Gated on Hugging Face:
+# accept the Gemma licence on the model page with the account whose HF_TOKEN the box uses.
+base: base.yaml
+run_id: functiongemma-270m
+model: google/functiongemma-270m-it
+params_b: 0.27
+tool_format: rua_functiongemma        # registered by so101_rl.verl_parsers
+use_remove_padding: true
+chat_template_kwargs: {}
