@@ -1,0 +1,12 @@
+{
+  "name": "sort_cubes",
+  "title": "Put a named cube in the bin",
+  "instruction": "put the {color} cube in the bin",
+  "variables": {"color": ["red", "green", "blue"]},
+  "goal": {"type": "in_fixture", "object": "{color}_cube", "fixture": "bin"},
+  "episode_steps": 200,
+  "control_hz": 20,
+  "image_size": 96,
+  "cameras": ["front", "wrist"],
+  "policy": "act"
+}

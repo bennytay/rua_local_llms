@@ -1,0 +1,20 @@
+# Large or generated files stay out of git: checkpoints, datasets, W&B runs, videos
+checkpoints/
+data/
+outputs/
+wandb/
+*.safetensors
+*.bin
+*.pt
+*.ckpt
+*.gguf
+*.mp4
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+.DS_Store
+.env
+code/tensquared/workspace/
+code/tensquared/web/node_modules/
+code/tensquared/web/dist/

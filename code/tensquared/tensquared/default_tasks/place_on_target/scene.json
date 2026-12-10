@@ -1,0 +1,14 @@
+{
+  "description": "The RL repo's place task: one 3 cm red cube (unrotated) and a green target pad",
+  "table": {"rgba": [0.66, 0.55, 0.43, 1]},
+  "objects": [
+    {"name": "red_cube", "shape": "box", "size": [0.015, 0.015, 0.015], "rgba": [0.9, 0.15, 0.15, 1],
+     "mass": 0.03, "friction": 1.5,
+     "spawn": {"x": [0.14, 0.21], "y": [-0.13, 0.13], "yaw": [0.0, 0.0]}}
+  ],
+  "fixtures": [
+    {"name": "target", "type": "pad", "size": [0.034, 0.034], "rgba": [0.1, 0.8, 0.2, 1],
+     "spawn": {"x": [0.14, 0.21], "y": [-0.13, 0.13]}}
+  ],
+  "randomize": {"light": 0.2, "color": 0.03, "table": 0.05, "camera": 0.008}
+}

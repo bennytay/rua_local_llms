@@ -1,0 +1,12 @@
+{
+  "name": "place_on_target",
+  "title": "Place the cube on the target",
+  "instruction": "place the red cube on the green target",
+  "goal": {"type": "in_fixture", "object": "red_cube", "fixture": "target", "release": true},
+  "episode_steps": 600,
+  "control_hz": 20,
+  "image_size": 96,
+  "cameras": ["front", "wrist"],
+  "policy": "llm_tools",
+  "llm": {"llm_task": "place", "mode": "openai"}
+}

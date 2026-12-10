@@ -1,0 +1,11 @@
+{
+  "name": "push_to_target",
+  "title": "Push a block onto a target",
+  "instruction": "push the green block onto the target",
+  "goal": {"type": "in_fixture", "object": "green_block", "fixture": "target", "release": false},
+  "episode_steps": 200,
+  "control_hz": 20,
+  "image_size": 96,
+  "cameras": ["front", "wrist"],
+  "policy": "act"
+}

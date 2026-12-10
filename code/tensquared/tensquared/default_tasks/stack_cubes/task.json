@@ -1,0 +1,11 @@
+{
+  "name": "stack_cubes",
+  "title": "Stack two cubes",
+  "instruction": "stack the red cube on the blue cube",
+  "goal": {"type": "on_top", "object": "red_cube", "base": "blue_cube"},
+  "episode_steps": 180,
+  "control_hz": 20,
+  "image_size": 96,
+  "cameras": ["front", "wrist"],
+  "policy": "act"
+}

@@ -1,0 +1,366 @@
+"""RL-trained LLM controller (external/RL_training_SO101) as a tensquared policy.
+
+That repo fine-tunes a text LLM (Qwen2.5 with GRPO, via verl, on a CUDA cluster) to drive an
+SO-101 through three tools: move_to(x, y, z) in cm, open_gripper(), close_gripper(). After each
+call the model reads the new state as text (gripper and cube positions, "holding cube: yes/no").
+
+This backend runs that model inside tensquared's simulator, so it can be evaluated, promoted to the
+skill library and chained in missions like any other skill:
+
+  * Prompts and tool schemas are imported from the submodule, so the model sees the same text
+    it was trained on. The state text is rebuilt from tensquared's privileged state in the same format.
+  * Each tool call becomes a smooth joint trajectory through tensquared's IK, played out one control
+    step at a time; when a turn's calls are done the model is asked for the next turn.
+  * The model needs object positions, which only the simulator provides. There is no
+    perception, so this policy refuses to run on the real arm.
+
+Where the model runs ("llm" in the task's task.json, or the env vars below):
+  mode "openai":   any OpenAI-compatible chat endpoint, e.g. `vllm serve <merged ckpt>` on the GPU
+                   box (TENSQUARED_LLM_URL, default http://localhost:8000/v1; TENSQUARED_LLM_MODEL).
+  mode "local":    Hugging Face transformers on this Mac (pip install transformers; TENSQUARED_LLM_MODEL
+                   = merged checkpoint folder or HF id). Slow but needs no server.
+  mode "scripted": the submodule's scripted expert, through the same tool interface. No model;
+                   used to check the bridge itself.
+Training is not done here: see external/RL_training_SO101/README.md.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .base import Policy, PolicyBackend
+
+SUBMODULE = Path(__file__).resolve().parents[2] / "external" / "RL_training_SO101"
+TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+DEFAULTS = {
+    "mode": "openai",                 # openai | local | scripted
+    "url": "http://localhost:8000/v1",
+    "model": "",                      # served model name, or local checkpoint folder / HF id
+    "llm_task": "place",              # which of the RL repo's tasks this is: reach | lift | place
+    "max_actions": 20,                # tool-call budget per episode (as in training)
+    "max_tokens": 256,
+    "settle_s": 0.3,                  # hold after each motion before reporting the state
+}
+
+
+def _prompts():
+    """The RL repo's prompts module (system prompt, tool schemas, opening message)."""
+    src = SUBMODULE / "src"
+    if not (src / "so101_rl" / "prompts.py").exists():
+        raise RuntimeError("external/RL_training_SO101 is missing. Run: git submodule update --init")
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    from so101_rl import prompts
+    return prompts
+
+
+def parse_tool_calls(text: str, limit: int) -> list[tuple[str, dict]]:
+    """Hermes-style <tool_call> blocks, as in the RL repo's evaluate.py."""
+    calls = []
+    for body in TOOL_CALL_RE.findall(text or "")[:limit]:
+        try:
+            call = json.loads(body)
+            calls.append((call["name"], call.get("arguments", {}) or {}))
+        except (json.JSONDecodeError, KeyError, TypeError):
+            calls.append(("__malformed__", {}))
+    return calls
+
+
+# ------------------------------------------------------------------ model clients
+class OpenAIClient:
+    def __init__(self, url: str, model: str, max_tokens: int):
+        self.url, self.model, self.max_tokens = url.rstrip("/"), model, max_tokens
+
+    def __call__(self, messages: list[dict], tools: list[dict]) -> str:
+        model = self.model
+        if not model:       # use whatever the server serves
+            with urllib.request.urlopen(self.url + "/models", timeout=30) as r:
+                model = self.model = json.loads(r.read())["data"][0]["id"]
+        body = {"model": model, "messages": messages, "tools": tools, "temperature": 0.0,
+                "max_tokens": self.max_tokens}
+        req = urllib.request.Request(self.url + "/chat/completions", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            msg = json.loads(r.read())["choices"][0]["message"]
+        text = msg.get("content") or ""
+        # If the server parsed the calls out, put them back as text, as the model wrote them in training.
+        for tc in msg.get("tool_calls") or []:
+            f = tc["function"]
+            args = f.get("arguments")
+            args = json.loads(args) if isinstance(args, str) and args else (args or {})
+            text += "\n<tool_call>\n" + json.dumps({"name": f["name"], "arguments": args}) + "\n</tool_call>"
+        return text
+
+
+class LocalClient:
+    def __init__(self, model: str, max_tokens: int):
+        try:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+        except ImportError as e:
+            raise RuntimeError("mode 'local' needs transformers: .venv/bin/pip install transformers") from e
+        if not model:
+            raise RuntimeError("Set the model (task.json llm.model or TENSQUARED_LLM_MODEL) to a merged checkpoint or HF id")
+        from .act import pick_device
+        self.torch, self.device, self.max_tokens = torch, pick_device(), max_tokens
+        self.tok = AutoTokenizer.from_pretrained(model)
+        self.model = AutoModelForCausalLM.from_pretrained(model, torch_dtype=torch.float16).to(self.device).eval()
+
+    def __call__(self, messages: list[dict], tools: list[dict]) -> str:
+        ids = self.tok.apply_chat_template(messages, tools=tools, add_generation_prompt=True, return_tensors="pt").to(self.device)
+        with self.torch.no_grad():
+            out = self.model.generate(ids, max_new_tokens=self.max_tokens, do_sample=False)
+        return self.tok.decode(out[0, ids.shape[1]:], skip_special_tokens=True)
+
+
+class ScriptedClient:
+    """The RL repo's scripted expert (sim/scripted.py), replayed as tool calls one turn at a time."""
+
+    HOVER, GRASP, LIFT = 6.0, 1.5, 8.0
+
+    def __init__(self, policy: "LLMToolPolicy"):
+        self.p = policy
+        self.plan: list[tuple[str, dict]] | None = None
+
+    def __call__(self, messages: list[dict], tools: list[dict]) -> str:
+        if self.plan is None:
+            cx, cy, cz = (self.p.obj_pos() * 100).tolist()
+            call = lambda x, y, z: ("move_to", {"x": round(x, 1), "y": round(y, 1), "z": round(z, 1)})
+            if self.p.cfg["llm_task"] == "reach":
+                self.plan = [call(cx, cy, cz + 5)]
+            else:
+                self.plan = [call(cx, cy, self.HOVER), call(cx, cy, self.GRASP), ("close_gripper", {}), call(cx, cy, self.LIFT)]
+                if self.p.cfg["llm_task"] == "place":
+                    tx, ty, _ = (self.p.target_pos() * 100).tolist()
+                    self.plan += [call(tx, ty, self.LIFT), call(tx, ty, self.GRASP + 1), ("open_gripper", {}),
+                                  call(tx, ty, self.HOVER)]
+        turn, self.plan = self.plan[:4], self.plan[4:]
+        if not turn:
+            return "Done."
+        return "\n".join("<tool_call>\n" + json.dumps({"name": n, "arguments": a}) + "\n</tool_call>" for n, a in turn)
+
+
+# ------------------------------------------------------------------ the policy
+class LLMToolPolicy(Policy):
+    needs_privileged = True           # act() reads obs["privileged"]; sim only
+
+    def __init__(self, cfg: dict[str, Any], hz: int):
+        self.cfg, self.hz = cfg, hz
+        self.prompts = _prompts()
+        mode = cfg["mode"]
+        if mode == "openai":
+            self.client = OpenAIClient(cfg["url"], cfg["model"], cfg["max_tokens"])
+        elif mode == "local":
+            self.client = LocalClient(cfg["model"], cfg["max_tokens"])
+        elif mode == "scripted":
+            self.client = None
+        else:
+            raise ValueError(f"Unknown llm mode '{mode}' (openai, local or scripted)")
+        self.reset()
+
+    def reset(self):
+        self.messages: list[dict] = []
+        self.pending: list[tuple[str, dict]] = []       # tool calls left in this turn
+        self.traj: list[np.ndarray] = []                # joint targets still to play for the current call
+        self.note = ""                                  # extra text for the current call's observation
+        self.cmd: np.ndarray | None = None              # last commanded action
+        self.n_actions = self.n_invalid = 0
+        self.finished = False
+        self._reporting = False
+        self.s: dict = {}
+        if self.cfg["mode"] == "scripted":
+            self.client = ScriptedClient(self)
+
+    # ----- what the model sees (same text as SO101Env.describe in the RL repo)
+    def _goal_names(self) -> tuple[str, str | None]:
+        g = self.s.get("goal") or {}
+        obj = g.get("object") or next(iter(self.s["objects"]))
+        return obj, g.get("fixture")
+
+    def obj_pos(self) -> np.ndarray:
+        return np.asarray(self.s["objects"][self._goal_names()[0]]["pos"], float)
+
+    def target_pos(self) -> np.ndarray:
+        fx = self._goal_names()[1]
+        if not fx:
+            raise RuntimeError("The 'place' task needs a goal fixture (a pad) in this scene")
+        return np.array([*self.s["fixtures"][fx]["pos"][:2], 0.0])
+
+    @staticmethod
+    def _fmt(p) -> str:
+        x, y, z = (np.asarray(p, float) * 100).round(1)
+        return f"(x={x:.1f}, y={y:.1f}, z={z:.1f})"
+
+    def task_instruction(self) -> str:
+        t = self.cfg["llm_task"]
+        if t == "reach":
+            return "Move the gripper so it is 5 cm directly above the red cube, then say you are done."
+        if t == "lift":
+            return "Pick up the red cube and lift it until its z is at least 5 cm, then say you are done."
+        return "Pick up the red cube and place it on the green target disc, release it, then say you are done."
+
+    def describe(self) -> str:
+        from ..sim.goals import holding
+        closed = self.cmd is not None and self.cmd[5] < 0.5
+        lines = [f"gripper position: {self._fmt(self.s['grip_pos'])} cm",
+                 f"gripper: {'closed' if closed else 'open'}",
+                 f"red cube position: {self._fmt(self.obj_pos())} cm"]
+        if self.cfg["llm_task"] == "place":
+            lines.append(f"green target position: {self._fmt(self.target_pos())} cm")
+        lines.append(f"holding cube: {'yes' if holding(self.s, self._goal_names()[0]) else 'no'}")
+        lines.append(f"actions remaining: {self.cfg['max_actions'] - self.n_actions}")
+        return "\n".join(lines)
+
+    # ----- tools -> joint trajectories
+    def _plan_motion(self, q_target: np.ndarray, grip: float, duration: float):
+        q0 = self.cmd.copy()
+        target = np.concatenate([q_target, [grip]])
+        n = max(1, round(duration * self.hz))
+        s = np.arange(1, n + 1) / n
+        s = s * s * (3 - 2 * s)
+        self.traj = [q0 + k * (target - q0) for k in s] + [target] * max(1, round(self.cfg["settle_s"] * self.hz))
+
+    def _reachable(self, p: np.ndarray, roll: float) -> tuple[np.ndarray, float]:
+        """IK for p, or for the nearest reachable point along the line from the shoulder (with the error)."""
+        from ..sim import robot
+        q = robot.ik(p, roll)
+        if q is not None:
+            return q, 0.0
+        centre = np.array([0.0, 0.0, robot.BASE_Z])
+        lo, hi, best = 0.0, 1.0, None
+        for _ in range(20):
+            mid = (lo + hi) / 2
+            q = robot.ik(centre + mid * (p - centre), roll)
+            if q is not None:
+                lo, best = mid, q
+            else:
+                hi = mid
+        if best is None:
+            return self.cmd[:5].copy(), float(np.linalg.norm(p - self.s["grip_pos"]))
+        return best, float(np.linalg.norm(p - (centre + lo * (p - centre))))
+
+    def _start_call(self, name: str, args: dict) -> str | None:
+        """Begin one tool call. Returns an observation now if nothing moves (invalid call / no budget)."""
+        from ..sim import robot
+        tools = [t["function"]["name"] for t in self.prompts.TOOL_SCHEMAS]
+        if name == "__malformed__":
+            self.n_invalid += 1
+            return "Malformed tool call JSON."
+        if name not in tools:
+            self.n_invalid += 1
+            return f"Unknown tool {name!r}. Available tools: {tools}"
+        if self.n_actions >= self.cfg["max_actions"]:
+            self.finished = True
+            return "Action budget exhausted. The episode is over."
+        if name == "move_to":
+            missing = [k for k in ("x", "y", "z") if k not in args]
+            if missing:
+                self.n_invalid += 1
+                return f"move_to is missing arguments: {missing}"
+            try:
+                req = np.array([float(args["x"]), float(args["y"]), float(args["z"])])
+            except (TypeError, ValueError) as e:
+                self.n_invalid += 1
+                return f"Invalid arguments for {name}: {e}"
+        self.n_actions += 1
+        grip = float(self.cmd[5])
+        if name == "move_to":
+            cm = np.clip(req, [-10.0, -35.0, 0.0], [40.0, 35.0, 30.0])     # the RL env's workspace limits
+            p = cm / 100
+            # The model doesn't control the wrist: keep the jaws square to a yaw-0 cube, as in training.
+            roll = robot.roll_for_yaw(math.atan2(p[1], p[0]), 0.0, math.pi / 2)
+            q, err = self._reachable(p, roll)
+            notes = []
+            if not np.allclose(req, cm):
+                notes.append(f"Requested point was outside the workspace and was clamped to {self._fmt(p)} cm.")
+            if err > 0.01:
+                notes.append(f"Target not fully reachable; closest point is {err * 100:.1f} cm away.")
+            self.note = "\n".join(notes)
+            dist = float(np.linalg.norm(q - self.cmd[:5]))
+            self._plan_motion(q, grip, float(np.clip(dist / 1.5, 0.4, 1.5)))
+        else:
+            self.note = ""
+            closing = name == "close_gripper"
+            self._plan_motion(self.cmd[:5], 0.0 if closing else 1.0, 0.6 if closing else 0.4)
+        return None
+
+    def _assistant_turn(self):
+        tools = self.prompts.TOOL_SCHEMAS
+        text = self.client(self.messages, tools)
+        self.messages.append({"role": "assistant", "content": text})
+        self.pending = parse_tool_calls(text, self.prompts.MAX_CALLS_PER_TURN)
+        if not self.pending:
+            self.finished = True        # the model says it's done
+
+    def _advance(self):
+        """Run tool calls until one needs motion, the model finishes, or the budget runs out."""
+        while not self.traj and not self.finished:
+            if not self.pending:
+                if self.n_actions >= self.cfg["max_actions"]:
+                    self.finished = True
+                    break
+                self._assistant_turn()
+                continue
+            name, args = self.pending.pop(0)
+            obs = self._start_call(name, args)
+            if obs is not None:
+                self.messages.append({"role": "tool", "content": obs})
+
+    def act(self, obs):
+        if "privileged" not in obs:
+            raise RuntimeError("The LLM controller needs object positions, which only the simulator provides. "
+                               "It can't run on the real arm.")
+        self.s = obs["privileged"]
+        if self.cmd is None:
+            self.cmd = np.concatenate([np.asarray(self.s["arm_q"], float), [1.0 if self.s["gripper"] > 0.5 else 0.0]])
+            self.messages[:] = self.prompts.initial_messages(self)     # uses task_instruction() and describe()
+        if self._reporting and not self.traj:
+            # The last call's motion and settle hold have now run: report the state it reached.
+            self.messages.append({"role": "tool", "content": "\n".join(x for x in (self.note, self.describe()) if x)})
+            self._reporting = False
+        if not self.traj:
+            self._advance()
+        if self.traj:
+            self.cmd = self.traj.pop(0)
+            self._reporting = not self.traj
+        return self.cmd.copy()
+
+
+class LLMToolsBackend(PolicyBackend):
+    name = "llm_tools"
+    label = "LLM controller (RL)"
+    description = ("A text LLM fine-tuned with RL (external/RL_training_SO101) that calls move_to / open / close. "
+                   "Trained on a GPU cluster; runs here in simulation only.")
+    trains_locally = False
+    needs_demos = False
+
+    def default_config(self) -> dict[str, Any]:
+        return dict(DEFAULTS)
+
+    def train(self, task, episodes, out_dir, config, init_from, emit, should_stop):
+        from .. import tasks
+        cfg = {**DEFAULTS, **(tasks.load_task(task).get("llm") or {}),
+               **{k: v for k, v in config.items() if k in DEFAULTS}}
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "llm.json").write_text(json.dumps(cfg, indent=2))
+        emit({"type": "log", "msg": "The LLM controller is trained with GRPO on a GPU machine "
+                                     "(external/RL_training_SO101: scripts/train_grpo.sh, then merge the checkpoint). "
+                                     f"Wrote llm.json (mode={cfg['mode']}); point it at the served or merged model."})
+        return {"remote": True, "mode": cfg["mode"], "llm_task": cfg["llm_task"]}
+
+    def load(self, ckpt_dir, task_spec):
+        f = ckpt_dir / "llm.json"
+        cfg = {**DEFAULTS, **(task_spec.get("llm") or {}), **(json.loads(f.read_text()) if f.exists() else {})}
+        cfg["url"] = os.environ.get("TENSQUARED_LLM_URL", cfg["url"])
+        cfg["model"] = os.environ.get("TENSQUARED_LLM_MODEL", cfg["model"])
+        cfg["mode"] = os.environ.get("TENSQUARED_LLM_MODE", cfg["mode"])
+        return LLMToolPolicy(cfg, int(task_spec.get("control_hz", 20)))

@@ -1,0 +1,11 @@
+{
+  "name": "place_in_bin",
+  "title": "Put a cube in the bin",
+  "instruction": "put the red cube in the bin",
+  "goal": {"type": "in_fixture", "object": "red_cube", "fixture": "bin"},
+  "episode_steps": 180,
+  "control_hz": 20,
+  "image_size": 96,
+  "cameras": ["front", "wrist"],
+  "policy": "act"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "pick_cube",
+  "title": "Pick up a cube",
+  "instruction": "pick up the red cube",
+  "goal": {"type": "lift", "object": "red_cube", "height": 0.05},
+  "episode_steps": 120,
+  "control_hz": 20,
+  "image_size": 96,
+  "cameras": ["front", "wrist"],
+  "policy": "act"
+}

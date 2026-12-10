@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Frontend
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+
+# Everything the platform generates: tasks, episodes, checkpoints, videos, sessions, robot calibration
+workspace/
+
+# Local tooling
+.claude/
+.DS_Store
+.env

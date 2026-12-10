@@ -1,0 +1,20 @@
+{
+  "description": "Red, green and blue cubes and a bin on a wooden table",
+  "table": {"rgba": [0.66, 0.55, 0.43, 1]},
+  "objects": [
+    {"name": "red_cube", "shape": "box", "size": [0.014, 0.014, 0.014], "rgba": [0.86, 0.16, 0.12, 1],
+     "mass": 0.03, "friction": 1.2,
+     "spawn": {"x": [0.13, 0.22], "y": [-0.12, 0.12], "yaw": [-3.14, 3.14], "in_fixture": {"fixture": "bin", "p": 0.25}}},
+    {"name": "green_cube", "shape": "box", "size": [0.014, 0.014, 0.014], "rgba": [0.18, 0.62, 0.3, 1],
+     "mass": 0.03, "friction": 1.2,
+     "spawn": {"x": [0.13, 0.22], "y": [-0.12, 0.12], "yaw": [-3.14, 3.14], "in_fixture": {"fixture": "bin", "p": 0.25}}},
+    {"name": "blue_cube", "shape": "box", "size": [0.014, 0.014, 0.014], "rgba": [0.15, 0.35, 0.85, 1],
+     "mass": 0.03, "friction": 1.2,
+     "spawn": {"x": [0.13, 0.22], "y": [-0.12, 0.12], "yaw": [-3.14, 3.14], "in_fixture": {"fixture": "bin", "p": 0.25}}}
+  ],
+  "fixtures": [
+    {"name": "bin", "type": "bin", "size": [0.042, 0.042, 0.022], "rgba": [0.2, 0.22, 0.26, 1],
+     "spawn": {"x": [0.09, 0.12], "y": [-0.16, 0.16]}}
+  ],
+  "randomize": {"light": 0.25, "color": 0.04, "table": 0.06, "camera": 0.008}
+}

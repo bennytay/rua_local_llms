@@ -1,0 +1,10 @@
+This repository includes a snapshot of code written by the tensquared hackathon team.
+
+code/tensquared        from https://github.com/IssyPro101/tensquared
+                       (imported via the fork bennytay/tensquared at 5b5b3cf21d9f75593876033d1c6afc08516dd5d8)
+code/rl_training_so101 from https://github.com/mhngu23/RL_training_SO101
+                       (imported via the fork bennytay/rl_training_so101 at 0cdf859fd7050df631f0179db04aaef0d7b8e95c)
+
+Neither upstream repository carried a licence file at the time of import, so copyright
+in that code stays with its original authors. Full commit history and authorship are in
+the upstream repositories. Ask the upstream authors before publishing or relicensing it.
