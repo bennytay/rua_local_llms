@@ -1,0 +1,120 @@
+# The LLM controller on the real SO-101: perception, safety, dry runs
+
+The RL-trained text model (`llm_tools`) needs the block and target positions as text, in cm, in the
+robot frame. On the real arm they come from one fixed USB camera with colour segmentation and a
+table calibration. Every command then passes through a safety guard before it can reach a motor,
+and a dry run (the default) exercises the whole loop with torque off.
+
+> **Untested on hardware.** Checked with synthetic camera frames and the fake servo bus
+> (`tests/test_real_arm.py`). Every run that moves the real arm needs the owner's approval.
+
+## What you need
+
+- A USB camera on a stand or clamp, looking down at the table in front of the arm (straight down
+  or at an angle). It must not move after calibration.
+- A small, solid, brightly coloured block, 2 to 4 cm (a toy block, a wooden cube, an eraser). It
+  doesn't have to be the sim's red cube: its colour is sampled from the camera and its height is a
+  setting. Pick a colour that isn't on the arm, the desk or the cables.
+- A flat target in another colour: a sticky note or a square of coloured paper.
+- Even lighting (no strong shadows or glare on the block).
+
+## Mac steps: test perception with your camera (no arm needed)
+
+From `code/tensquared`:
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt        # or, for perception only: numpy opencv-python pillow
+
+# 1. Find the camera. Allow camera access for Terminal when macOS asks
+#    (System Settings > Privacy & Security > Camera), then run again.
+.venv/bin/python -m tensquared.hardware.perception_tool cameras
+
+# 2. Print the calibration mat at 100% scale and check its 10 cm bar with a ruler.
+.venv/bin/python -m tensquared.hardware.perception_tool mat --out calibration_mat.pdf
+#    Lay it flat, near edge 8 cm in front of the arm's pan axis (the centre of the base's turning
+#    servo), centred left-right on the arm. Tape it down.
+
+# 3. Colours: click the block, then the target. Set your block's height in cm.
+.venv/bin/python -m tensquared.hardware.perception_tool tune --camera 1 --height-cm 3
+#    The mask window should show only the block and the target in white. If not, run tune again
+#    and click a well-lit part of the block.
+
+# 4. Calibrate: put the block on each cross the terminal names and press SPACE (s skips one).
+.venv/bin/python -m tensquared.hardware.perception_tool calibrate
+#    It prints the error per point and the RMS. Under 0.5 cm is good; above 1 cm, recalibrate.
+
+# 5. Check: move the block around and compare the overlay with a ruler.
+.venv/bin/python -m tensquared.hardware.perception_tool check
+```
+
+`check` prints the same lines the model reads (`red cube position: (x=.., y=.., z=..) cm`,
+`green target position: ...`). The label stays "red cube" whatever your block's colour, because
+that is the text the model was trained on.
+
+If you'd rather not print the mat, measure positions with a ruler and pass them yourself:
+`calibrate --points "12,-7;12,7;20,-7;20,7;28,0;16,0"` (x forward, y to the robot's left, cm).
+A flat target is calibrated through the block's fit by default; for a few mm more accuracy, run
+`calibrate --which target` with the target on the crosses.
+
+## Dry runs of the whole loop
+
+Serve the model locally with any OpenAI-compatible server (Ollama on `http://localhost:11434/v1`,
+`mlx_lm.server` on `http://localhost:8080/v1`, llama.cpp's `llama-server`), then:
+
+```bash
+# Camera + model only, virtual arm (no USB needed). --mode scripted swaps the model for a scripted expert.
+.venv/bin/python -m tensquared.cli robot-llm --llm-task place --no-arm 1 \
+    --url http://localhost:11434/v1 --model <served model name>
+
+# With the arm plugged in and calibrated (Robot page): the real driver reads the joints,
+# torque stays OFF and nothing is written to the motors.
+.venv/bin/python -m tensquared.cli robot-llm --llm-task place --url http://localhost:11434/v1 --model <name>
+```
+
+In a dry run the commanded pose stands in for the measured one, so the model sees its moves
+"happen"; holding is simulated (closed while the fingertips are at the block), and a released block
+is reported where it was put down. Each run writes `workspace/robot/llm_runs/<time>-dry.jsonl`
+(every model message with its latency, then every 20 Hz command: requested, sent after the guard,
+measured joints, guard notes, fingertip cm, perceived block and target) and an `.mp4` of the camera
+with the detections drawn on. The result line gives time per model turn (mean and median), tool
+calls, invalid calls and safety interventions.
+
+A live run is `--real 1`. Don't start one without the owner's approval.
+
+## Safety guard
+
+Limits are in `workspace/robot/safety.json` (written with these defaults the first time):
+
+| Check | Where | Default |
+|---|---|---|
+| Workspace box for the fingertips | every `move_to` is clamped into it (the model is told), and every 20 Hz command whose fingertips would leave it is refused (arm holds) | x 5 to 32 cm, y -25 to 25 cm, z 0.3 to 25 cm, 8 to 32 cm from the pan axis |
+| Table | a command putting the fingertips below the floor is refused | 3 mm above the table |
+| Joint limits | clamped | the range recorded at calibration, inside the sim's limits |
+| Joint speed | each step is capped; `move_to` plans are slowed so the cap never has to cut in | 1.0 rad/s (and never above `max_speed` in config.json) |
+| Gripper | command range and rate | 0 to 1, 2 per second; servo torque and current limits as set in `configure_follower` |
+| Tracking | measured joints more than 0.35 rad off the command for 1 s (stall or collision): the run stops and the arm holds where it is | |
+| Bad output | non-finite or malformed commands raise before anything is sent | |
+
+The guard sits in `SO101Arm.send`, so it applies to every policy on the real arm (ACT deploys and
+teleop too), not only the LLM controller. It never applies in simulation, so sim evaluations match
+training.
+
+## Known gaps
+
+- Positions assume the block rests on the table. A block on top of something reads low.
+- While the block is held, it is reported between the jaws (the camera can't see it well then).
+- On the real arm "holding" means the gripper stopped short of closing fully
+  (`HOLD_MIN_OPENING` in `real_llm.py`); a very thin block may need a lower threshold.
+- The gripper always points down and the wrist isn't controlled, as in training: blocks
+  rotated far from square to the arm are harder to grasp.
+
+## Files
+
+```
+tensquared/hardware/perception.py       colour segmentation, homography, Perceiver
+tensquared/hardware/perception_tool.py  cameras / mat / tune / calibrate / check (OpenCV windows)
+tensquared/hardware/safety.py           SafetyLimits, SafetyGuard
+tensquared/hardware/real_llm.py         robot-llm: the loop, the state dict, VirtualArm, logs
+tests/test_real_arm.py                  synthetic frames + fake servo bus
+```

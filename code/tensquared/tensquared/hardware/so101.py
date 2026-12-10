@@ -122,13 +122,19 @@ def list_ports() -> list[dict]:
 class SO101Arm:
     """One SO-101 arm (follower or leader) on a serial port."""
 
-    def __init__(self, port: str | feetech.Port, calib: Calibration, max_speed: float = 1.2, hz: int = 20):
+    def __init__(self, port: str | feetech.Port, calib: Calibration, max_speed: float = 1.2, hz: int = 20,
+                 limits=None):
+        from .safety import SafetyGuard, SafetyLimits
         self.calib = calib
         self.bus = feetech.Bus(port)
         self.ids = [calib.ids[m] for m in MOTORS]
-        self.max_step = max_speed / hz           # rad per control step
         self.limits = calib.joint_limits()
+        lim = limits or SafetyLimits()
+        lim.max_joint_speed = min(lim.max_joint_speed, max_speed)
+        self.guard = SafetyGuard(lim, self.limits, hz)
+        self.max_step = lim.max_joint_speed / hz           # rad per control step
         self.last_target: np.ndarray | None = None
+        self.last_grip: float | None = None
         found = self.bus.scan(self.ids)
         if sorted(found) != sorted(self.ids):
             self.bus.close()
@@ -160,27 +166,20 @@ class SO101Arm:
         self.bus.torque(self.ids, on)
         if on:
             self.last_target = None
+            self.last_grip = None
 
-    def send(self, action: np.ndarray) -> dict:
-        """Command one action, with safety limits. Returns what was actually sent and why it changed."""
-        a = np.asarray(action, dtype=np.float64).reshape(-1).copy()
-        notes = []
-        if not np.all(np.isfinite(a)):
-            raise ValueError("non-finite action")
-        clipped = np.clip(a[:5], self.limits[:, 0], self.limits[:, 1])
-        if np.any(np.abs(clipped - a[:5]) > 1e-6):
-            notes.append("joint limit")
-        a[:5] = clipped
-        ref = self.last_target if self.last_target is not None else self.read_state()[:5]
-        step = np.clip(a[:5] - ref, -self.max_step, self.max_step)
-        if np.any(np.abs(step - (a[:5] - ref)) > 1e-6):
-            notes.append("speed limit")
-        a[:5] = ref + step
-        if robot.fk(a[:5])[2] < 0.004:                   # would drive the gripper into the table
-            a[:5] = ref
-            notes.append("table")
+    def send(self, action: np.ndarray, write: bool = True) -> dict:
+        """Command one action through the safety guard (joint limits, speed cap, workspace box, table,
+        gripper range). Returns what was sent and why it changed. write=False is a dry run: the command
+        is computed and tracked but nothing is written to the servos."""
+        if self.last_target is None:
+            now = self.read_state()
+            self.last_target, self.last_grip = now[:5].astype(np.float64), float(now[5])
+        a, notes = self.guard.filter(action, self.last_target, self.last_grip)
         self.last_target = a[:5].copy()
-        self.bus.goto({self.calib.ids[m]: v for m, v in self.calib.to_raw(a).items()})
+        self.last_grip = float(a[5])
+        if write:
+            self.bus.goto({self.calib.ids[m]: v for m, v in self.calib.to_raw(a).items()})
         return {"sent": a, "notes": notes}
 
     def close(self):

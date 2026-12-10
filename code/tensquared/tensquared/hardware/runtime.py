@@ -87,7 +87,7 @@ class RealRobot:
 
     is_real = True
 
-    def __init__(self, task: str, cameras: list[str], image_size: int, instruction: str = ""):
+    def __init__(self, task: str, cameras: list[str], image_size: int, instruction: str = "", dry_run: bool = False):
         from .cameras import Camera, square
         self._square = square
         cfg = load_config()
@@ -109,8 +109,11 @@ class RealRobot:
         self.size = image_size
         self.instruction = instruction
         self.twin = _twin(task)
-        self.arm.configure_follower()
-        self.arm.torque(True)
+        if dry_run:
+            self.arm.torque(False)          # motors stay limp; commands are computed and logged only
+        else:
+            self.arm.configure_follower()
+            self.arm.torque(True)
         self.state = self.arm.read_state()
         self.frames: dict[str, np.ndarray] = {}
 
@@ -284,8 +287,8 @@ def deploy(emit: Emit, task: str, version: int | None = None, seconds: float = 2
     version, run_dir, policy = pipeline.load_policy(task, version)
     instr = instruction or spec["instruction"]
     if getattr(policy, "needs_privileged", False) and target != "sim":
-        raise RuntimeError(f"{task} v{version} is the LLM controller: it needs object positions from the simulator "
-                           "and has no perception, so it can't run on the real arm. Use target 'sim'.")
+        raise RuntimeError(f"{task} v{version} is the LLM controller: on the real arm it runs with camera perception "
+                           "through `cli robot-llm` (dry run by default), not deploy. Use target 'sim' here.")
     if target == "sim":
         rb: Any = SimRobot(task, seed)
         if instruction:
@@ -293,7 +296,7 @@ def deploy(emit: Emit, task: str, version: int | None = None, seconds: float = 2
     else:
         if "{" in instr:
             raise RuntimeError("This skill's instruction has variables; say which one to run (e.g. which colour)")
-        rb = RealRobot(task, spec.get("cameras", ["front", "wrist"]), int(spec.get("image_size", 96)), instr)
+        rb = RealRobot(task, spec.get("cameras", ["front", "wrist"]), int(spec.get("image_size", 96)), instr, dry_run)
     label = f"{'Dry run' if dry_run else 'Running'} {task} v{version} on the {'real robot' if rb.is_real else 'simulator'}"
     emit({"type": "log", "msg": label + f" for up to {seconds:.0f} s"})
     video, notes_count, steps = [], {}, 0
@@ -306,9 +309,11 @@ def deploy(emit: Emit, task: str, version: int | None = None, seconds: float = 2
             obs = rb.observe()
             a = policy.act(pipeline.policy_obs(policy, obs, None if rb.is_real else rb.env.privileged()))
             if dry_run:
-                if rb.is_real:
-                    rb.twin.set_robot_state(np.asarray(a, dtype=np.float32))
                 info = {"notes": ["dry run"]}
+                if rb.is_real:   # same safety filtering as a live run, but nothing is written to the servos
+                    info = rb.arm.send(a, write=False)
+                    info["notes"] = info["notes"] + ["dry run"]
+                    rb.twin.set_robot_state(np.asarray(info["sent"], dtype=np.float32))
             else:
                 info = rb.act(a)
             for n in info["notes"]:

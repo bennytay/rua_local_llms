@@ -16,7 +16,7 @@ be evaluated, promoted to the skill library and chained in missions like an ACT 
 | Prompts, tool schemas | `so101_rl/prompts.py` | imported from the submodule, so the text is identical |
 | State text | `SO101Env.describe()` | rebuilt in the same format from tensquared's privileged state |
 | Simulator and arm model | MuJoCo Menagerie SO-101, its own IK | tensquared's arm and IK (`tensquared/sim/robot.py`) |
-| Real arm | motor traces for replay (`motor_trace.py`) | refused: the model needs object positions and there's no perception |
+| Real arm | motor traces for replay (`motor_trace.py`) | `cli robot-llm`: camera perception gives the positions, dry run by default (docs/real_arm_llm.md) |
 
 The two simulators differ (arm geometry, home pose, cube spawn region), so expect some drop
 from the RL repo's own evaluation numbers. `place_on_target` is set up to be close: one 3 cm
