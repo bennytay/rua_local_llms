@@ -15,7 +15,7 @@ Agreed between the eval, training and real-arm workstreams. Change them here fir
 | held_out | skill | stack | red cube onto blue cube, released |
 | held_out | shape | lift/place_cylinder, lift/place_small_block | 2.6 x 4 cm cylinder, 2 cm block |
 
-Scripted expert success, 30 seeds: 100% on everything except stack (87%).
+Scripted expert success, 30 seeds: 97-100% per task except stack (87%). Random: 0% everywhere.
 
 `rua.env.make_env(task, seed)` returns a `RuaEnv` (subclass of `SO101Env`): same `move_to`,
 `open_gripper`, `close_gripper`, `describe`, `success`, `reward`. Eval seeds are
