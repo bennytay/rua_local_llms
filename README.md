@@ -12,7 +12,9 @@ held-out tasks, time per turn, and failure modes.
 | Path | What |
 |---|---|
 | `configs/` | one file per run: model size, seed, tasks, RL steps |
+| `rua/` | eval harness: task registry, held-out tasks, tool-call parsers per model family, episode runner |
 | `scripts/` | `train_h100.sh`, `eval_all.py`, `latency_mac.py` |
+| `docs/interfaces.md` | shared interfaces: tasks, parsers, episode JSONL |
 | `results/` | JSONL episode logs per run |
 | `analysis/` | notebook for tables and plots |
 | `paper/` | write-up |
@@ -26,7 +28,7 @@ git submodule the original repo used.
 
 Training (CUDA GPU, e.g. one H100): see `code/rl_training_so101/README.md`.
 Simulation, evaluation and the real arm: see `code/tensquared/README.md`.
-Sweep scripts will be added under `scripts/`.
+Evaluation (any OpenAI-compatible server, or a Mac for latency): see `scripts/README.md`.
 
 ## Credit
 

@@ -1,0 +1,9 @@
+mujoco>=3.2
+numpy
+openai>=1.40
+pytest
+# analysis notebook
+pandas
+matplotlib
+tabulate
+jupyter

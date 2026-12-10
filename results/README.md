@@ -1,4 +1,5 @@
-One JSONL file per run: `results/<run_id>.jsonl`, one line per episode.
+Episode logs, one JSON line per episode (fields in `docs/interfaces.md`).
 
-Fields: `run_id`, `model`, `model_size`, `task`, `split` (train / held_out), `seed`, `success`,
-`turns`, `time_per_turn_s`, `tool_calls` (list of `{name, args, result}`).
+- `results/<run_id>/<label>.jsonl`: `scripts/eval_all.py` (one file per model per eval run)
+- `results/latency_mac/<label>.jsonl` + `summary.md`: `scripts/latency_mac.py`
+- `results/baselines/`: scripted expert (ceiling) and random (floor), all 14 tasks x 10 seeds
