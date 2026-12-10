@@ -1,0 +1,204 @@
+"""CPU tests for the training pipeline: configs, teacher data, tool-call parsers, SFT dataset class.
+
+    python -m pytest tests/test_training_pipeline.py -q
+
+Tests that need verl are skipped when it is not installed. None needs a GPU or network.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(REPO), str(REPO / "code/rl_training_so101/src"), str(REPO / "scripts")]
+
+import sweep  # noqa: E402
+from so101_rl.tool_formats import ParsedCall, parse_functiongemma, parse_lfm2, render_functiongemma, render_lfm2  # noqa: E402
+
+RUNS = ["qwen2.5-1.5b", "qwen3.5-0.8b", "lfm2.5-1.2b", "functiongemma-270m", "qwen3-0.6b", "calib_qwen2.5-1.5b"]
+CALLS = [ParsedCall("move_to", {"x": 21.5, "y": -3.0, "z": 6.0}), ParsedCall("close_gripper", {})]
+
+
+# ---- configs -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("run", RUNS)
+def test_config_resolves(run):
+    cfg = sweep.load(REPO / f"configs/{run}.yaml")
+    assert sweep.check(cfg) == []
+    assert cfg["run_id"] == run
+
+
+def test_runs_differ_only_in_model_fields():
+    base = {k: v for k, v in sweep.load(REPO / "configs/qwen2.5-1.5b.yaml").items() if k in ("sft", "grpo", "tasks")}
+    for run in RUNS[1:5]:
+        cfg = sweep.load(REPO / f"configs/{run}.yaml")
+        assert {k: cfg[k] for k in base} == base, run
+
+
+def test_calibration_is_short():
+    cfg = sweep.load(REPO / "configs/calib_qwen2.5-1.5b.yaml")
+    assert cfg["grpo"]["steps"] == 10 and cfg["sft"]["max_steps"] == 20
+    assert cfg["grpo"]["batch_size"] == sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")["grpo"]["batch_size"]
+
+
+def test_thinking_off_reaches_both_stages():
+    cfg = sweep.load(REPO / "configs/qwen3.5-0.8b.yaml")
+    assert "+data.apply_chat_template_kwargs.enable_thinking=false" in sweep.sft_args(cfg, "d", "o")
+    assert "+data.apply_chat_template_kwargs.enable_thinking=false" in sweep.grpo_args(cfg)
+
+
+def test_train_grpo_overrides_are_read_from_the_script():
+    cfg = sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")
+    ov = sweep._train_grpo_overrides(sweep.grpo_env(cfg, "M", "/d", "/o"))
+    assert "actor_rollout_ref.model.path=M" in ov
+    assert "data.train_batch_size=64" in ov
+    assert any(o.startswith("actor_rollout_ref.rollout.multi_turn.format=") for o in ov)
+
+
+def test_cost_table_without_calibration():
+    table = sweep.cost_table(None, 2.69, 25, 2900)
+    assert "ESTIMATE" in table and "all four" in table
+
+
+def test_meta_records_commit(tmp_path):
+    cfg = sweep.load(REPO / "configs/calib_qwen2.5-1.5b.yaml")
+    meta = sweep.write_meta(cfg, tmp_path / "m.json", ["timing.grpo_step_s=12.5", 'hf_repo="me/x"'])
+    assert len(meta["git"]["commit"]) == 40
+    assert meta["timing"]["grpo_step_s"] == 12.5 and meta["hf_repo"] == "me/x"
+
+
+def test_grpo_step_seconds(tmp_path):
+    log = tmp_path / "g.log"
+    log.write_text("step:1 - timing_s/step:100.0 - x\nstep:2 - timing_s/step:80.5\nstep:3 - timing_s/step:90\n")
+    assert sweep.grpo_step_seconds(log) == 90.0
+
+
+# ---- tool-call formats -------------------------------------------------------------------------
+
+
+def test_lfm2_round_trip():
+    text = "Moving.\n" + render_lfm2(CALLS)
+    content, calls, bad = parse_lfm2(text)
+    assert [(c.name, c.args) for c in calls] == [(c.name, c.args) for c in CALLS] and bad == 0
+    assert content.strip() == "Moving."
+    assert parse_lfm2("<|tool_call_start|>[move_to(1, 2)]<|tool_call_end|>")[2] == 1
+
+
+def test_functiongemma_round_trip():
+    content, calls, bad = parse_functiongemma(render_functiongemma(CALLS))
+    assert [(c.name, c.args) for c in calls] == [(c.name, c.args) for c in CALLS] and bad == 0
+
+
+# ---- teacher data ------------------------------------------------------------------------------
+
+
+def test_teacher_data_scripted(tmp_path):
+    out = tmp_path / "sft"
+    subprocess.run(
+        [sys.executable, str(REPO / "scripts/make_teacher_data.py"), "--teacher", "scripted", "--n", "12",
+         "--recovery-frac", "0.5", "--out", str(out)],
+        check=True, capture_output=True,
+    )
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["successful"] >= 10
+    import pandas as pd
+
+    df = pd.read_parquet(out / "train.parquet")
+    msgs = json.loads(df.iloc[0]["messages"])
+    assert msgs[0]["role"] == "system" and msgs[1]["role"] == "user"
+    roles = {m["role"] for m in msgs}
+    assert roles == {"system", "user", "assistant", "tool"}
+    # arguments stay per-call dicts (no nulls for the other tools' keys)
+    for m in msgs:
+        for tc in m.get("tool_calls", []):
+            if tc["function"]["name"] != "move_to":
+                assert tc["function"]["arguments"] == {}
+    # SFT seeds never overlap RL validation seeds
+    assert df["seed"].min() >= 2_000_000
+
+
+# ---- verl pieces (skipped without verl) --------------------------------------------------------
+
+
+class _FakeTok:
+    """decode() returns the text that was 'encoded' (ids index into a list of strings)."""
+
+    unk_token_id = 0
+
+    def __init__(self):
+        self.texts = []
+
+    def encode(self, text):
+        self.texts.append(text)
+        return [len(self.texts) - 1]
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(self.texts[i] for i in ids)
+
+    def convert_tokens_to_ids(self, t):
+        return 0
+
+
+@pytest.mark.parametrize("fmt,render", [("rua_lfm2", render_lfm2), ("rua_functiongemma", render_functiongemma)])
+def test_verl_parser(fmt, render):
+    pytest.importorskip("verl")
+    from verl.experimental.agent_loop.tool_parser import ToolParser
+
+    import so101_rl.verl_parsers  # noqa: F401
+
+    tok = _FakeTok()
+    parser = ToolParser.get_tool_parser(fmt, tok)
+    content, calls = asyncio.run(parser.extract_tool_calls(tok.encode("ok " + render(CALLS))))
+    assert [(c.name, json.loads(c.arguments)) for c in calls] == [(c.name, c.args) for c in CALLS]
+    assert "ok" in content
+    _, none = asyncio.run(parser.extract_tool_calls(tok.encode("Done, the cube is lifted.")))
+    assert none == []
+
+
+def _hermes_tokenizer():
+    """A word-level tokenizer with a Qwen2.5-style hermes chat template, built offline."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    tok = Tokenizer(models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True)
+    tok.model = models.WordLevel(vocab={**{chr(i): i for i in range(256)}, "[UNK]": 256}, unk_token="[UNK]")
+    tok.pre_tokenizer = pre_tokenizers.Split("", "isolated")
+    fast = PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="[UNK]", pad_token="[UNK]", eos_token="[UNK]")
+    fast.chat_template = (
+        "{% for m in messages %}"
+        "{% if m.role == 'system' %}<s>{{ m.content }}{% if tools %} T:{{ tools | length }}{% endif %}</s>"
+        "{% elif m.role == 'user' %}<u>{{ m.content }}</u>"
+        "{% elif m.role == 'tool' %}<t>{{ m.content }}</t>"
+        "{% else %}<a>{{ m.content }}{% for tc in m.tool_calls or [] %}<tool_call>{\"name\": \"{{ tc.function.name }}\", "
+        "\"arguments\": {{ tc.function.arguments | tojson }}}</tool_call>{% endfor %}</a>{% endif %}"
+        "{% endfor %}{% if add_generation_prompt %}<a>{% endif %}"
+    )
+    return fast
+
+
+def test_json_messages_sft_dataset(tmp_path):
+    pytest.importorskip("verl")
+    from omegaconf import OmegaConf
+
+    from so101_rl.sft_dataset import JsonMessagesSFTDataset
+
+    out = tmp_path / "sft"
+    subprocess.run(
+        [sys.executable, str(REPO / "scripts/make_teacher_data.py"), "--n", "6", "--tasks", "lift", "--out", str(out)],
+        check=True, capture_output=True,
+    )
+    cfg = OmegaConf.create({"max_length": 20000, "truncation": "error", "pad_mode": "no_padding", "messages_key": "messages", "tools_key": "tools"})
+    tok = _hermes_tokenizer()
+    ds = JsonMessagesSFTDataset(str(out / "train.parquet"), tok, cfg)
+    item = ds[0]
+    trained = "".join(tok.convert_ids_to_tokens(item["input_ids"][item["loss_mask"].bool()].tolist()))
+    assert '"name": "close_gripper", "arguments": {}' in trained  # no {"x": null, ...}
+    assert "holding cube" not in trained  # observations are not trained on

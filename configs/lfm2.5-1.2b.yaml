@@ -1,0 +1,11 @@
+# Liquid LFM2.5: gated short-convolution blocks + GQA attention (Lfm2ForCausalLM).
+# vLLM serves it natively; verl has no LFM2-specific patch, so remove-padding is off: packing
+# several sequences into one row would let the short convolutions see across sequence borders.
+# Untested in verl. If it fails, fall back to qwen3-0.6b.yaml and say so in the results.
+base: base.yaml
+run_id: lfm2.5-1.2b
+model: LiquidAI/LFM2.5-1.2B-Instruct
+params_b: 1.17
+tool_format: rua_lfm2                 # registered by so101_rl.verl_parsers
+use_remove_padding: false
+chat_template_kwargs: {}

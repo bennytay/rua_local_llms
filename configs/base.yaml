@@ -1,0 +1,38 @@
+# Settings shared by every run of the sweep. A model config names this file in `base:` and
+# overrides only what is about the model itself (path, tool-call format, chat template), so the
+# runs differ in the model and nothing else. Change a value here, not in a model file.
+
+tasks: [reach, lift, place]           # training tasks (the eval harness owns the held-out ones)
+max_actions: 20
+
+teacher_data:                         # scripts/make_teacher_data.py, made once and shared
+  scripted_episodes: 3000
+  recovery_frac: 0.25
+  claude_episodes: 0                  # set e.g. 300 to mix in Claude episodes (needs an API key)
+  claude_model: claude-opus-5-5
+
+sft:
+  epochs: 2
+  lr: 1.0e-5
+  warmup_ratio: 0.05
+  scheduler: cosine
+  batch_size: 32                      # episodes per optimizer step
+  micro_batch_size: 4
+  max_length: 6144                    # tokens of one whole episode
+  max_steps: null                     # null = epochs decide
+
+grpo:
+  steps: 100                          # GRPO steps after SFT (the existing 1.5B model had 60, no SFT)
+  n_train: 8192                       # RL episodes (> steps * batch_size, so none repeats)
+  n_val: 128
+  batch_size: 64                      # episodes per step
+  group_size: 8                       # rollouts per episode
+  mini_batch_size: 32
+  lr: 1.0e-6
+  kl_coef: 0.001
+  max_prompt_length: 1024
+  max_response_length: 5120
+  max_turns: 21
+  rollout_gpu_mem_util: 0.5
+  save_freq: 20
+  test_freq: 10

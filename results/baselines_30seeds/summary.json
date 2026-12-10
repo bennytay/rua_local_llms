@@ -1,0 +1,34 @@
+{
+  "scripted": {
+    "train": {
+      "episodes": 90,
+      "success": 0.9777777777777777,
+      "time_per_turn_p50_s": null,
+      "malformed_per_ep": 0.0,
+      "errors": 0
+    },
+    "held_out": {
+      "episodes": 330,
+      "success": 0.9818181818181818,
+      "time_per_turn_p50_s": null,
+      "malformed_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "random": {
+    "train": {
+      "episodes": 90,
+      "success": 0.0,
+      "time_per_turn_p50_s": null,
+      "malformed_per_ep": 0.0,
+      "errors": 0
+    },
+    "held_out": {
+      "episodes": 330,
+      "success": 0.0,
+      "time_per_turn_p50_s": null,
+      "malformed_per_ep": 0.0,
+      "errors": 0
+    }
+  }
+}

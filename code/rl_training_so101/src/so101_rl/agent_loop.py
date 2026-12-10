@@ -29,6 +29,7 @@ from verl.experimental.agent_loop.tool_agent_loop import AgentData, ToolAgentLoo
 from verl.experimental.agent_loop.tool_parser import FunctionCall
 from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 
+from . import verl_parsers  # noqa: F401  registers the rua_lfm2 / rua_functiongemma tool parsers
 from .media import save_episode_video
 from .prompts import TOOL_SCHEMAS, execute_tool
 from .sim.env import SO101Env, build_model

@@ -1,0 +1,8 @@
+# Fallback for lfm2.5-1.2b if LFM2.5 can't be trained with verl 0.9.
+base: base.yaml
+run_id: qwen3-0.6b
+model: Qwen/Qwen3-0.6B
+params_b: 0.6
+tool_format: hermes
+use_remove_padding: true
+chat_template_kwargs: {enable_thinking: false}

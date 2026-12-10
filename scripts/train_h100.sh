@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+# One sweep run on a rented GPU box: setup, data, preflight, SFT, GRPO, merge, push to Hugging Face.
+#
+#   bash scripts/train_h100.sh configs/calib_qwen2.5-1.5b.yaml     # first: ~30 min, measures step times
+#   bash scripts/train_h100.sh configs/qwen3.5-0.8b.yaml
+#   STAGES=grpo,push bash scripts/train_h100.sh configs/X.yaml     # re-run some stages only
+#   DRY_RUN=1 bash scripts/train_h100.sh configs/X.yaml            # print what would run (works on a laptop)
+#
+# Environment:
+#   HF_TOKEN          write token; needed to push and to download FunctionGemma (gated)
+#   HF_REPO_PREFIX    where models go, default "<your HF user>/rua-" -> <user>/rua-<run_id> (private)
+#   WANDB_API_KEY     optional; without it logs go to the console and log files only
+#   ANTHROPIC_API_KEY optional; only if base.yaml asks for Claude teacher episodes
+#   WORK              big disk for venv, data, checkpoints (default /workspace/rua, RunPod's volume)
+#   STAGES            comma list from: setup,data,preflight,sft,grpo,merge,push (default: all)
+#   ALLOW_DIRTY=1     run with uncommitted changes (the run then can't be tied to one commit)
+#   NGPUS             GPUs to use (default 1)
+#
+# Every run writes $WORK/runs/<run_id>/run_meta.json: git commit, resolved config, package
+# versions, GPU, timings (seconds per SFT and GRPO step) and the Hugging Face commit. The same file
+# is uploaded next to the model.
+set -euo pipefail
+
+CONFIG=${1:?usage: bash scripts/train_h100.sh configs/<run>.yaml}
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RL="$REPO/code/rl_training_so101"
+WORK=${WORK:-/workspace/rua}
+STAGES=${STAGES:-setup,data,preflight,sft,grpo,merge,push}
+NGPUS=${NGPUS:-1}
+DRY_RUN=${DRY_RUN:-0}
+VENV=${VENV:-$WORK/venv}
+VERL_VERSION=${VERL_VERSION:-0.9.0}
+
+has() { [[ ",$STAGES," == *",$1,"* ]]; }
+run() { echo "+ $*"; [[ "$DRY_RUN" == 1 ]] || "$@"; }
+now() { date +%s; }
+
+PY=python3
+[[ -x "$VENV/bin/python" ]] && PY="$VENV/bin/python"
+SWEEP() { "$PY" "$REPO/scripts/sweep.py" "$@"; }
+
+if [[ "$DRY_RUN" != 1 ]] && ! has setup; then
+  [[ -x "$VENV/bin/python" ]] || { echo "no venv at $VENV; include the setup stage" >&2; exit 1; }
+fi
+if [[ "$DRY_RUN" == 1 && ! -x "$VENV/bin/python" ]]; then
+  "$PY" -c "import yaml" 2>/dev/null || { echo "dry run needs python3 with pyyaml" >&2; exit 1; }
+fi
+
+RUN_ID=$(SWEEP show "$CONFIG" --get run_id)
+OUT="$WORK/runs/$RUN_ID"
+META="$OUT/run_meta.json"
+SFT_DATA="$WORK/data/sft/mix"
+RL_DATA="$WORK/data/rl/$(SWEEP show "$CONFIG" --get grpo.n_train)"
+mkdir -p "$OUT" "$WORK/data" 2>/dev/null || true
+export PYTHONPATH="$REPO:$RL/src:${PYTHONPATH:-}"   # rua (eval thread's package) + so101_rl
+export MUJOCO_GL=${MUJOCO_GL:-egl}
+export HF_HOME=${HF_HOME:-$WORK/hf}
+if [[ -z "${WANDB_API_KEY:-}" ]]; then LOGGER="['console']"; else LOGGER="['console','wandb']"; fi
+export LOGGER
+
+echo "== $RUN_ID  ($(SWEEP show "$CONFIG" --get model))  stages: $STAGES  work: $WORK"
+
+# ---- tie the run to a commit -------------------------------------------------------------------
+if [[ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" && "${ALLOW_DIRTY:-0}" != 1 ]]; then
+  echo "Uncommitted changes in $REPO. Commit them (so the run is reproducible) or set ALLOW_DIRTY=1." >&2
+  [[ "$DRY_RUN" == 1 ]] || exit 1
+fi
+
+# ---- setup -------------------------------------------------------------------------------------
+if has setup; then
+  t0=$(now)
+  if [[ "$DRY_RUN" != 1 ]]; then
+    command -v nvidia-smi >/dev/null || { echo "no NVIDIA GPU visible" >&2; exit 1; }
+    nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+    # vLLM >= 0.18 wheels need a recent driver; pick a box whose driver supports CUDA >= 12.9
+    # (RunPod: filter "CUDA version" 12.9 or 13.x).
+    nvidia-smi | grep -o "CUDA Version: [0-9.]*" || true
+  fi
+  command -v uv >/dev/null || run bash -c "curl -LsSf https://astral.sh/uv/install.sh | sh"
+  export PATH="$HOME/.local/bin:$PATH"
+  [[ -x "$VENV/bin/python" ]] || run uv venv --python 3.12 "$VENV"
+  export UV_LINK_MODE=copy
+  # verl 0.9 is the first release whose vLLM (>= 0.18) serves Qwen3.5; one stack for every model.
+  run env VIRTUAL_ENV="$VENV" uv pip install "verl[vllm]==$VERL_VERSION" "huggingface_hub>=0.30" hydra-core pyyaml wandb \
+    -e "$RL[video,dev]"
+  # flash-attn has no PyPI wheels; use a prebuilt one if given (FLASH_ATTN_WHEEL=url matching the
+  # installed torch/CUDA/python), else train without remove-padding (same results, slower).
+  if [[ -n "${FLASH_ATTN_WHEEL:-}" ]]; then run env VIRTUAL_ENV="$VENV" uv pip install "flash-attn @ $FLASH_ATTN_WHEEL"; fi
+  run bash "$RL/scripts/fetch_assets.sh"
+  [[ -x "$VENV/bin/python" ]] && PY="$VENV/bin/python"
+  [[ "$DRY_RUN" == 1 ]] || SWEEP meta "$CONFIG" --out "$META" --set "timing.setup_s=$(( $(now) - t0 ))"
+fi
+
+FLASH_OK=1
+if [[ "$DRY_RUN" != 1 ]]; then
+  "$PY" -c "import flash_attn" 2>/dev/null || FLASH_OK=0
+  SWEEP meta "$CONFIG" --out "$META" --set "flash_attn_available=$FLASH_OK"
+fi
+EXTRA_RMPAD=()
+if [[ "$FLASH_OK" == 0 ]]; then
+  echo "flash-attn not installed: remove-padding off for this run (slower; recorded in run_meta.json)"
+  EXTRA_RMPAD=(model.use_remove_padding=False)
+fi
+
+# ---- data --------------------------------------------------------------------------------------
+if has data; then
+  t0=$(now)
+  if [[ ! -f "$SFT_DATA/train.parquet" ]]; then
+    N_SCRIPTED=$(SWEEP show "$CONFIG" --get teacher_data.scripted_episodes)
+    REC=$(SWEEP show "$CONFIG" --get teacher_data.recovery_frac)
+    N_CLAUDE=$(SWEEP show "$CONFIG" --get teacher_data.claude_episodes)
+    run "$PY" "$REPO/scripts/make_teacher_data.py" --teacher scripted --n "$N_SCRIPTED" --recovery-frac "$REC" --out "$WORK/data/sft/scripted"
+    PARTS=("$WORK/data/sft/scripted")
+    if [[ "$N_CLAUDE" -gt 0 ]]; then
+      run "$PY" "$REPO/scripts/make_teacher_data.py" --teacher claude --n "$N_CLAUDE" --seed0 100000 \
+        --model "$(SWEEP show "$CONFIG" --get teacher_data.claude_model)" --out "$WORK/data/sft/claude"
+      PARTS+=("$WORK/data/sft/claude")
+    fi
+    run "$PY" "$REPO/scripts/make_teacher_data.py" --merge "${PARTS[@]}" --out "$SFT_DATA"
+  fi
+  if [[ ! -f "$RL_DATA/train.parquet" ]]; then
+    run "$PY" "$RL/scripts/make_dataset.py" --out "$RL_DATA" \
+      --tasks "$(SWEEP show "$CONFIG" --get tasks | tr -d '[]" ' )" \
+      --n-train "$(SWEEP show "$CONFIG" --get grpo.n_train)" --n-val "$(SWEEP show "$CONFIG" --get grpo.n_val)"
+  fi
+  [[ "$DRY_RUN" == 1 ]] || SWEEP meta "$CONFIG" --out "$META" --set "timing.data_s=$(( $(now) - t0 ))" \
+    "data.sft=\"$SFT_DATA\"" "data.rl=\"$RL_DATA\""
+fi
+
+# ---- preflight: template + parser + verl SFT dataset on CPU --------------------------------------
+if has preflight; then
+  run "$PY" "$REPO/scripts/preflight.py" "$CONFIG" --data "$SFT_DATA" 2>&1 | tee "$OUT/preflight.log"
+fi
+
+# ---- SFT ---------------------------------------------------------------------------------------
+SFT_DIR="$OUT/sft"
+if has sft; then
+  t0=$(now)
+  mapfile -t SFT_ARGS < <(SWEEP sft-args "$CONFIG" --data "$SFT_DATA" --out "$SFT_DIR" --logger "$LOGGER" --gpus "$NGPUS")
+  run "$VENV/bin/torchrun" --standalone --nnodes=1 --nproc_per_node="$NGPUS" -m verl.trainer.sft_trainer \
+    "${SFT_ARGS[@]}" "${EXTRA_RMPAD[@]}" 2>&1 | tee "$OUT/sft.log"
+  if [[ "$DRY_RUN" != 1 ]]; then
+    SFT_STEPS=$(cat "$SFT_DIR/latest_checkpointed_iteration.txt" 2>/dev/null || ls -d "$SFT_DIR"/global_step_* | sed 's/.*_//' | sort -n | tail -1)
+    DT=$(( $(now) - t0 ))
+    SWEEP meta "$CONFIG" --out "$META" --set "timing.sft_s=$DT" "timing.sft_steps=$SFT_STEPS" \
+      "timing.sft_step_s=$("$PY" -c "print(round($DT/$SFT_STEPS, 2))")"
+  fi
+fi
+SFT_HF=$(ls -d "$SFT_DIR"/global_step_*/huggingface 2>/dev/null | sort -V | tail -1 || true)
+[[ -n "$SFT_HF" || "$DRY_RUN" == 1 ]] || ! has grpo || { echo "no SFT model under $SFT_DIR" >&2; exit 1; }
+SFT_HF=${SFT_HF:-$SFT_DIR/global_step_N/huggingface}
+
+# ---- GRPO --------------------------------------------------------------------------------------
+GRPO_DIR="$OUT/grpo"
+if has grpo; then
+  t0=$(now)
+  eval "$(SWEEP grpo-env "$CONFIG" --model "$SFT_HF" --data "$RL_DATA" --out "$GRPO_DIR")"
+  export NGPUS LOGGER PROJECT_NAME=rua_sweep
+  mapfile -t GRPO_ARGS < <(SWEEP grpo-args "$CONFIG")
+  RMPAD_GRPO=()
+  [[ "$FLASH_OK" == 1 ]] || RMPAD_GRPO=(actor_rollout_ref.model.use_remove_padding=False)
+  run bash "$RL/scripts/train_grpo.sh" "${GRPO_ARGS[@]}" "${RMPAD_GRPO[@]}" 2>&1 | tee "$OUT/grpo.log"
+  if [[ "$DRY_RUN" != 1 ]]; then
+    STEP_S=$(SWEEP grpo-step-seconds "$OUT/grpo.log")
+    SWEEP meta "$CONFIG" --out "$META" --set "timing.grpo_s=$(( $(now) - t0 ))" "timing.grpo_step_s=${STEP_S:-null}"
+  fi
+fi
+
+# ---- merge the last GRPO actor into a Hugging Face model -----------------------------------------
+FINAL="$OUT/final_hf"
+if has merge; then
+  LAST=$(cat "$GRPO_DIR/latest_checkpointed_iteration.txt" 2>/dev/null || echo N)
+  run "$VENV/bin/python" -m verl.model_merger merge --backend fsdp \
+    --local_dir "$GRPO_DIR/global_step_$LAST/actor" --target_dir "$FINAL"
+  [[ "$DRY_RUN" == 1 ]] || SWEEP meta "$CONFIG" --out "$META" --set "grpo_final_step=$LAST"
+  cp "$OUT"/*.log "$FINAL/" 2>/dev/null || true
+fi
+
+# ---- push to a private Hugging Face repo ----------------------------------------------------------
+if has push; then
+  if [[ -z "${HF_TOKEN:-}" ]]; then
+    echo "HF_TOKEN not set: skipping the push. The model is at $FINAL" >&2
+  else
+    PREFIX=${HF_REPO_PREFIX:-$("$PY" -c "from huggingface_hub import whoami; print(whoami()['name'])" 2>/dev/null)/rua-}
+    REPO_ID="${PREFIX}${RUN_ID}"
+    if [[ "$DRY_RUN" == 1 ]]; then
+      echo "+ push $FINAL -> $REPO_ID (private) with run_meta.json"
+    else
+      SWEEP meta "$CONFIG" --out "$META" --set "hf_repo=\"$REPO_ID\""
+      URL=$(SWEEP push "$FINAL" --repo "$REPO_ID" --meta "$META")
+      SWEEP meta "$CONFIG" --out "$META" --set "hf_commit_url=\"$URL\""
+      echo "pushed: $URL"
+    fi
+  fi
+fi
+
+if [[ "$DRY_RUN" != 1 && -f "$META" ]]; then
+  echo "== run_meta: $META"
+  "$PY" -c "import json;m=json.load(open('$META'));print(json.dumps({k:m.get(k) for k in ('run_id','git','timing','hf_repo')},indent=1))"
+  [[ "$RUN_ID" == calib_* ]] && SWEEP cost --calib "$META"
+fi

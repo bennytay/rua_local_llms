@@ -188,6 +188,17 @@ class SO101Env:
                 touching.add(body)
         return len(touching) == 2 and not on_floor
 
+    def jaw_contact(self) -> bool:
+        """Either gripper jaw touches the cube."""
+        d = self.data
+        for i in range(d.ncon):
+            c = d.contact[i]
+            if self._cube_geom in (c.geom1, c.geom2):
+                other = c.geom2 if c.geom1 == self._cube_geom else c.geom1
+                if self.model.geom_bodyid[other] in self._gripper_bodies:
+                    return True
+        return False
+
     def _reach_dist(self) -> float:
         """Distance from TCP to a pre-grasp point 5 cm above the cube."""
         return float(np.linalg.norm(self.tcp_pos - (self.cube_pos + [0, 0, 0.05])))
@@ -358,8 +369,12 @@ class SO101Env:
             return self._reach_dist() < 0.02
         if self.task == "lift":
             return self.is_grasped() and self.cube_pos[2] > LIFT_HEIGHT
+        # The cube must rest on the table inside the disc AND have been let go: gripper open and no
+        # jaw touching it. (Before, pressing the cube onto the disc with a closed gripper passed,
+        # because is_grasped() is false whenever the cube touches the floor.)
         resting = self.cube_pos[2] < CUBE_HALF + 0.005
-        return resting and self._place_dist() < TARGET_RADIUS and not self.is_grasped()
+        released = not self.gripper_closed and not self.jaw_contact()
+        return resting and released and self._place_dist() < TARGET_RADIUS
 
     def reward(self) -> tuple[float, dict]:
         """Final episode reward in [0, 1] (success = 1) plus diagnostics.

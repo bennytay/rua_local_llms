@@ -1,0 +1,3 @@
+label,family,size (B),train success %,train n,held-out success %,held-out ±95% (pp),held-out n,time/turn p50 (s),turns/ep,malformed/ep,native format %,errors
+random,baseline,0.0,0.0,90,0.0,0.58,330,,9.0,0.0,100.0,0
+scripted,baseline,0.0,97.78,90,98.18,1.54,330,,6.07,0.0,100.0,0
