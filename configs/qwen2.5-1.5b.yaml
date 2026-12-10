@@ -1,0 +1,8 @@
+# Baseline: the model behind hoang-khora/so101-qwen2.5-1.5b-grpo, now SFT then GRPO.
+base: base.yaml
+run_id: qwen2.5-1.5b
+model: Qwen/Qwen2.5-1.5B-Instruct
+params_b: 1.54
+tool_format: hermes                   # verl built-in parser
+use_remove_padding: true
+chat_template_kwargs: {}
