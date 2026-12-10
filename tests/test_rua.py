@@ -23,7 +23,9 @@ from rua.tasks import TASKS, held_out_tasks, resolve, train_tasks  # noqa: E402
 from so101_rl.prompts import execute_tool, initial_messages  # noqa: E402
 from so101_rl.sim.env import SO101Env  # noqa: E402
 
+sys.path.insert(0, str(ROOT / "scripts"))
 import fake_openai  # noqa: E402
+import mlx_server  # noqa: E402
 
 
 def test_registry():
@@ -153,6 +155,48 @@ def test_episode_against_fake_server(fam):
         json.dumps(rec)
     finally:
         srv.shutdown()
+
+
+def run_fake(fam):
+    srv, url = fake_openai.serve(fam)
+    try:
+        info = model_info("frontier-model", base_url=url)
+        rec = asyncio.run(run_episode(OpenAIChatPolicy("frontier-model", url), info, "reach", 1_000_000, "test"))
+        return rec, srv.RequestHandlerClass.requests
+    finally:
+        srv.shutdown()
+
+
+def test_bad_structured_calls_count_as_format_errors():
+    rec, reqs = run_fake("bad_calls")
+    assert rec["error"] is None
+    assert rec["n_format_errors"] == 2 and rec["n_malformed"] == 1 and rec["native_format"] is False
+    assert [c["name"] for c in rec["tool_calls"]] == ["open_gripper", "__malformed__"]
+    assert "gripper position" in rec["tool_calls"][0]["result"]  # a call with no arguments still runs
+    sent = reqs[1]["messages"]
+    history = next(m["tool_calls"] for m in sent if m["role"] == "assistant")
+    assert all(isinstance(json.loads(c["function"]["arguments"]), dict) for c in history)
+
+
+def test_cut_off_reply_is_a_format_error_not_done():
+    rec, _ = run_fake("cut_off")
+    assert rec["end_reason"] == "cut_off"
+    assert rec["n_format_errors"] == 1 and rec["native_format"] is False
+
+
+def test_clean_episode_has_no_format_errors():
+    rec, _ = run_fake("structured")
+    assert rec["n_format_errors"] == 0 and rec["native_format"] is True
+
+
+def test_mlx_server_keeps_bad_calls():
+    f = mlx_server.TolerantToolCallFormatter(lambda text, tools: json.loads(text), None, streaming=True)
+    calls = f(['{"name": "close_gripper"}', '{"name": "move_to", ', "[1]", '{"name": "move_to", "arguments": {"x": 1}}'])
+    assert [c["function"]["name"] for c in calls] == ["close_gripper", "__malformed__", "__malformed__", "move_to"]
+    assert [c["function"].get("format_error") for c in calls] == ["missing_arguments", "unparseable", "unparseable", None]
+    assert calls[0]["function"]["arguments"] == "{}" and json.loads(calls[3]["function"]["arguments"]) == {"x": 1}
+    assert [c["index"] for c in calls] == [0, 1, 2, 3]
+    assert f([]) == [] and f(None) == []
 
 
 def test_run_many_jsonl_and_resume(tmp_path):

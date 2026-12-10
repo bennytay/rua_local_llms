@@ -4,6 +4,7 @@
 |---|---|---|
 | `eval_all.py` | models x tasks x seeds in the sim, one JSONL line per episode | anywhere; `--serve vllm` on a GPU box |
 | `latency_mac.py` | time per turn per model on a Mac (mlx_lm.server or llama-server), plus success | M2 MacBook Air |
+| `mlx_server.py` | mlx_lm.server that passes bad tool calls on instead of losing them; `latency_mac.py` starts it | Mac |
 | `train_h100.sh` | setup, teacher data, preflight, SFT, GRPO, merge, push to a private HF repo for one config; `DRY_RUN=1` prints the commands (see `docs/training.md`) | H100 |
 | `make_teacher_data.py` | scripted and Claude teacher episodes in the sim, successful ones kept as SFT data | anywhere (CPU) |
 | `preflight.py` | chat template + tool parser + verl SFT dataset check for one config | anywhere with verl + HF access |
