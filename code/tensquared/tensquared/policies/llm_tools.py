@@ -11,8 +11,10 @@ skill library and chained in missions like any other skill:
     it was trained on. The state text is rebuilt from tensquared's privileged state in the same format.
   * Each tool call becomes a smooth joint trajectory through tensquared's IK, played out one control
     step at a time; when a turn's calls are done the model is asked for the next turn.
-  * The model needs object positions, which only the simulator provides. There is no
-    perception, so this policy refuses to run on the real arm.
+  * The model needs object positions. In sim they come from privileged state. On the real arm,
+    `hardware/real_llm.py` builds the same state dict from camera perception and the arm's joint
+    readings (with "holding" measured from the gripper), and sets `safety` so every move_to is
+    clamped into the safe workspace before it becomes a trajectory.
 
 Where the model runs ("llm" in the task's task.json, or the env vars below):
   mode "openai":   any OpenAI-compatible chat endpoint, e.g. `vllm serve <merged ckpt>` on the GPU
@@ -153,8 +155,9 @@ class ScriptedClient:
 class LLMToolPolicy(Policy):
     needs_privileged = True           # act() reads obs["privileged"]; sim only
 
-    def __init__(self, cfg: dict[str, Any], hz: int):
+    def __init__(self, cfg: dict[str, Any], hz: int, safety=None):
         self.cfg, self.hz = cfg, hz
+        self.safety = safety          # hardware.safety.SafetyGuard on the real arm, None in sim
         self.prompts = _prompts()
         mode = cfg["mode"]
         if mode == "openai":
@@ -177,6 +180,7 @@ class LLMToolPolicy(Policy):
         self.finished = False
         self._reporting = False
         self.s: dict = {}
+        self.turn_times: list[float] = []               # seconds per model call (project metric)
         if self.cfg["mode"] == "scripted":
             self.client = ScriptedClient(self)
 
@@ -216,7 +220,8 @@ class LLMToolPolicy(Policy):
                  f"red cube position: {self._fmt(self.obj_pos())} cm"]
         if self.cfg["llm_task"] == "place":
             lines.append(f"green target position: {self._fmt(self.target_pos())} cm")
-        lines.append(f"holding cube: {'yes' if holding(self.s, self._goal_names()[0]) else 'no'}")
+        held = self.s["holding"] if "holding" in self.s else holding(self.s, self._goal_names()[0])
+        lines.append(f"holding cube: {'yes' if held else 'no'}")
         lines.append(f"actions remaining: {self.cfg['max_actions'] - self.n_actions}")
         return "\n".join(lines)
 
@@ -275,18 +280,29 @@ class LLMToolPolicy(Policy):
         grip = float(self.cmd[5])
         if name == "move_to":
             cm = np.clip(req, [-10.0, -35.0, 0.0], [40.0, 35.0, 30.0])     # the RL env's workspace limits
+            safe_note = False
+            if self.safety is not None:                                     # real arm: safe workspace box
+                cm, why = self.safety.clamp_target(cm)
+                safe_note = bool(why)
             p = cm / 100
             # The model doesn't control the wrist: keep the jaws square to a yaw-0 cube, as in training.
             roll = robot.roll_for_yaw(math.atan2(p[1], p[0]), 0.0, math.pi / 2)
-            q, err = self._reachable(p, roll)
+            q, err = self._reachable(p if self.safety is None else self.safety.ik_target(p), roll)
             notes = []
             if not np.allclose(req, cm):
-                notes.append(f"Requested point was outside the workspace and was clamped to {self._fmt(p)} cm.")
+                where = "the safe workspace" if safe_note else "the workspace"
+                notes.append(f"Requested point was outside {where} and was clamped to {self._fmt(p)} cm.")
             if err > 0.01:
                 notes.append(f"Target not fully reachable; closest point is {err * 100:.1f} cm away.")
             self.note = "\n".join(notes)
             dist = float(np.linalg.norm(q - self.cmd[:5]))
-            self._plan_motion(q, grip, float(np.clip(dist / 1.5, 0.4, 1.5)))
+            duration = float(np.clip(dist / 1.5, 0.4, 1.5))
+            if self.safety is not None:
+                # Slow enough that the joint speed cap never has to step in (smoothstep peaks at 1.5x the mean
+                # speed), so the arm is where the plan says when the state is reported.
+                worst = float(np.max(np.abs(q - self.cmd[:5])))
+                duration = max(duration, 1.6 * worst / self.safety.limits.max_joint_speed)
+            self._plan_motion(q, grip, duration)
         else:
             self.note = ""
             closing = name == "close_gripper"
@@ -295,7 +311,10 @@ class LLMToolPolicy(Policy):
 
     def _assistant_turn(self):
         tools = self.prompts.TOOL_SCHEMAS
+        import time
+        t0 = time.time()
         text = self.client(self.messages, tools)
+        self.turn_times.append(time.time() - t0)
         self.messages.append({"role": "assistant", "content": text})
         self.pending = parse_tool_calls(text, self.prompts.MAX_CALLS_PER_TURN)
         if not self.pending:
@@ -317,8 +336,8 @@ class LLMToolPolicy(Policy):
 
     def act(self, obs):
         if "privileged" not in obs:
-            raise RuntimeError("The LLM controller needs object positions, which only the simulator provides. "
-                               "It can't run on the real arm.")
+            raise RuntimeError("The LLM controller needs object positions: from the simulator, or on the real arm "
+                               "from camera perception (cli robot-llm).")
         self.s = obs["privileged"]
         if self.cmd is None:
             self.cmd = np.concatenate([np.asarray(self.s["arm_q"], float), [1.0 if self.s["gripper"] > 0.5 else 0.0]])

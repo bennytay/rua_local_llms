@@ -9,6 +9,7 @@
     python -m tensquared.cli teacher-check --task sort_cubes
     python -m tensquared.cli mission --task sort_cubes --steps '["put the red cube in the bin"]'
     python -m tensquared.cli robot-deploy --task pick_cube --target sim --seconds 10
+    python -m tensquared.cli robot-llm --llm-task place --no-arm 1      # LLM + camera, dry run, no arm
     python -m tensquared.cli agent --session <id> --prompt "..."
 
 Progress events are printed as JSON lines prefixed with "@@event ".
@@ -53,6 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     add("robot-teleop", instruction=(str, None), max_seconds=(float, 30.0))
     add("robot-deploy", version=(int, None), seconds=(float, 20.0), dry_run=(int, 0), instruction=(str, None),
         target=(str, "real"), seed=(int, 0))
+    add("robot-llm", llm_task=(str, "place"), seconds=(float, 90.0), real=(int, 0), no_arm=(int, 0),
+        url=(str, None), model=(str, None), mode=(str, None))
+    add("robot-touch-table", touches=(int, 3))
     a = p.parse_args(argv)
 
     from . import data, pipeline
@@ -96,6 +100,14 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "robot-deploy":
             from .hardware import runtime
             runtime.deploy(emit, a.task, a.version, a.seconds, bool(a.dry_run), a.instruction, a.target, a.seed)
+        elif a.cmd == "robot-llm":
+            # Dry run unless --real 1: torque off, commands logged, nothing written to the motors.
+            from .hardware import real_llm
+            real_llm.run(emit, a.llm_task, a.seconds, dry_run=not a.real, no_arm=bool(a.no_arm),
+                         url=a.url, model=a.model, mode=a.mode)
+        elif a.cmd == "robot-touch-table":
+            from .hardware import real_llm
+            real_llm.touch_table(emit, a.touches)
     except Exception as e:
         emit({"type": "error", "msg": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-3000:]})
         return 1

@@ -13,6 +13,7 @@ cd web && npm run build                          # rebuild the dashboard after e
 .venv/bin/python tests/test_agent.py             # agent loop against a scripted fake Claude
 .venv/bin/python tests/test_hardware.py          # SO-101 driver against a fake servo bus
 .venv/bin/python tests/test_llm_tools.py         # RL LLM controller bridge against a fake OpenAI server
+.venv/bin/python tests/test_real_arm.py          # perception, safety guard, robot-llm dry runs (fake camera + bus)
 .venv/bin/python -m tensquared.cli diagnose --task sort_cubes --n 8   # same state x every instruction; seen vs unseen error
 .venv/bin/python -m tensquared.cli --help              # every pipeline stage as a command
 .venv/bin/python -m tensquared.cli teacher-check --task pick_cube --n 10
@@ -42,8 +43,10 @@ Long jobs (demos, training, loops) take 10 to 30 minutes on an M1 Pro: run them 
 - Docs and code don't cite or link papers or articles.
 - `external/RL_training_SO101` is a git submodule (`git submodule update --init`): GRPO training of a
   text LLM controller, run on a CUDA cluster with its own pinned deps. tensquared only imports its
-  `so101_rl/prompts.py`; `tensquared/policies/llm_tools.py` runs the model as the `llm_tools` policy in sim
-  only (it reads privileged object positions via `pipeline.policy_obs`). See docs/llm_controller.md.
+  `so101_rl/prompts.py`; `tensquared/policies/llm_tools.py` runs the model as the `llm_tools` policy (in sim
+  it reads privileged object positions via `pipeline.policy_obs`). On the real arm `cli robot-llm`
+  (`hardware/real_llm.py`) feeds it camera perception instead, dry run by default. See docs/llm_controller.md
+  and docs/real_arm_llm.md.
 
 ## Current state (2026-12-05)
 
