@@ -1,0 +1,82 @@
+{
+  "functiongemma-270m": {
+    "train": {
+      "episodes": 3,
+      "success": 0.0,
+      "time_per_turn_p50_s": 0.6291,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    },
+    "held_out": {
+      "episodes": 2,
+      "success": 0.0,
+      "time_per_turn_p50_s": 0.6713,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "qwen3.5-0.8b": {
+    "train": {
+      "episodes": 3,
+      "success": 0.0,
+      "time_per_turn_p50_s": 0.4685,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    },
+    "held_out": {
+      "episodes": 2,
+      "success": 0.0,
+      "time_per_turn_p50_s": 0.47314999999999996,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "lfm2.5-1.2b": {
+    "held_out": {
+      "episodes": 2,
+      "success": 0.0,
+      "time_per_turn_p50_s": 0.1784,
+      "format_errors_per_ep": 2.0,
+      "errors": 0
+    },
+    "train": {
+      "episodes": 3,
+      "success": 0.0,
+      "time_per_turn_p50_s": 0.2134,
+      "format_errors_per_ep": 0.6666666666666666,
+      "errors": 0
+    }
+  },
+  "qwen2.5-1.5b": {
+    "train": {
+      "episodes": 3,
+      "success": 0.3333333333333333,
+      "time_per_turn_p50_s": 0.92435,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    },
+    "held_out": {
+      "episodes": 2,
+      "success": 0.0,
+      "time_per_turn_p50_s": 1.5846,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "qwen2.5-1.5b-grpo": {
+    "train": {
+      "episodes": 3,
+      "success": 0.3333333333333333,
+      "time_per_turn_p50_s": 0.588,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    },
+    "held_out": {
+      "episodes": 2,
+      "success": 0.0,
+      "time_per_turn_p50_s": 1.04115,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  }
+}
