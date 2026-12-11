@@ -30,6 +30,7 @@ from verl.experimental.agent_loop.tool_parser import FunctionCall
 from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 
 from . import verl_parsers  # noqa: F401  registers the rua_lfm2 / rua_functiongemma tool parsers
+from .function_gemma import is_function_gemma, tool_result_ids
 from .media import save_episode_video
 from .prompts import TOOL_SCHEMAS, execute_tool
 from .sim.env import SO101Env, build_model
@@ -56,6 +57,9 @@ class SO101AgentLoop(ToolAgentLoop):
         ]
         self.tools = {t.name: t for t in tools}
         self.tool_schemas = [t.tool_schema.model_dump(exclude_unset=True, exclude_none=True) for t in tools]
+        self._function_gemma = is_function_gemma(self.tokenizer)
+        if self._function_gemma:
+            self.turn_separator = []  # tool results follow the call directly
 
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         extra_info = kwargs.get("extra_info") or {}
@@ -90,6 +94,18 @@ class SO101AgentLoop(ToolAgentLoop):
         output.reward_score = score
         output.extra_fields["reward_extra_info"] = {"score": score, **info}
         return output
+
+    async def _handle_processing_tools_state(self, agent_data: AgentData):
+        # verl makes one agent loop per trajectory, so this can live on self
+        self._calls = [c.name for c in agent_data.tool_calls[: self.max_parallel_calls]]
+        self._last_id = agent_data.response_ids[-1] if agent_data.response_ids else None
+        return await super()._handle_processing_tools_state(agent_data)
+
+    async def apply_chat_template(self, messages: list[dict], *args, **kwargs) -> list[int]:
+        # verl renders a turn's tool results without tool names, which FunctionGemma's template refuses
+        if self._function_gemma and all(m["role"] == "tool" for m in messages):
+            return tool_result_ids(self.tokenizer, self._calls, [m["content"] for m in messages], self._last_id)
+        return await super().apply_chat_template(messages, *args, **kwargs)
 
     async def _call_tool(
         self, tool_call: FunctionCall, tools_kwargs: dict[str, Any], agent_data: AgentData
