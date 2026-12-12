@@ -66,6 +66,7 @@ def main() -> None:
     kw = cfg.get("chat_template_kwargs") or {}
     from transformers import AutoTokenizer
     from verl.experimental.agent_loop.tool_parser import ToolParser
+    from verl.tools.schemas import OpenAIFunctionToolSchema
 
     import so101_rl.verl_parsers  # noqa: F401  registers rua_* parsers
 
@@ -79,12 +80,15 @@ def main() -> None:
 
     for r in rows:
         messages, tools = json.loads(r["messages"]), json.loads(r["tools"])
+        # GRPO hands the parser the tool schemas, and some parsers need them: verl's qwen3_coder
+        # (Qwen3.5) reads parameter types from them and returns every value as a string without.
+        schemas = [OpenAIFunctionToolSchema.model_validate(t) for t in tools]
         full = tok.apply_chat_template(messages, tools=tools, tokenize=True, **kw)
         full = full["input_ids"] if isinstance(full, dict) else full
         lengths.append(len(full))
         for m, text in assistant_segments(tok, messages, tools, kw, warnings):
             ids = tok.encode(text, add_special_tokens=False)
-            _, calls = asyncio.run(parser.extract_tool_calls(ids))
+            _, calls = asyncio.run(parser.extract_tool_calls(ids, schemas))
             want = [(c["function"]["name"], c["function"]["arguments"]) for c in m["tool_calls"]]
             got = [(c.name, json.loads(c.arguments)) for c in calls]
             ok = len(want) == len(got) and all(

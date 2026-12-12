@@ -15,6 +15,13 @@
 #   STAGES            comma list from: setup,data,preflight,sft,grpo,merge,push (default: all)
 #   ALLOW_DIRTY=1     run with uncommitted changes (the run then can't be tied to one commit)
 #   NGPUS             GPUs to use (default 1)
+#   FLASH_ATTN_WHEEL  url of a flash-attn wheel matching the pinned torch/CUDA/python; without one the
+#                     runs use PyTorch SDPA with remove-padding off (same results, slower)
+#   VLLM_VERSION, TRANSFORMERS_VERSION   pins installed with verl (defaults below)
+#   KEEP_CKPT=1       keep the full SFT and GRPO checkpoints after a successful push (by default only
+#                     the SFT model's huggingface/ folder is kept, so the four runs fit on 300 GB)
+#   MUJOCO_GL         egl by default; the script falls back to "disable" (no validation videos)
+#                     when EGL can't load
 #
 # Every run writes $WORK/runs/<run_id>/run_meta.json: git commit, resolved config, package
 # versions, GPU, timings (seconds per SFT and GRPO step) and the Hugging Face commit. The same file
@@ -30,13 +37,24 @@ NGPUS=${NGPUS:-1}
 DRY_RUN=${DRY_RUN:-0}
 VENV=${VENV:-$WORK/venv}
 VERL_VERSION=${VERL_VERSION:-0.9.0}
+# verl 0.9.0 only asks for vLLM >= 0.18, so an unpinned install takes the newest vLLM, which verl
+# was never run with. 0.27.1 is the last vLLM before verl 0.9.0's release and needs torch 2.13
+# (CUDA 13 wheels), the torch verl's install docs name; transformers 5.5.3 is verl's pin for vLLM.
+VLLM_VERSION=${VLLM_VERSION:-0.27.1}
+TRANSFORMERS_VERSION=${TRANSFORMERS_VERSION:-5.5.3}
 
 has() { [[ ",$STAGES," == *",$1,"* ]]; }
 run() { echo "+ $*"; [[ "$DRY_RUN" == 1 ]] || "$@"; }
 now() { date +%s; }
 
 PY=python3
-[[ -x "$VENV/bin/python" ]] && PY="$VENV/bin/python"
+# Every stage, and the scripts they call (train_grpo.sh runs a bare `python`), must use the venv.
+use_venv() {
+  [[ -x "$VENV/bin/python" ]] || return 0
+  PY="$VENV/bin/python"
+  export VIRTUAL_ENV="$VENV" PATH="$VENV/bin:$PATH" PYTHON="$VENV/bin/python"
+}
+use_venv
 SWEEP() { "$PY" "$REPO/scripts/sweep.py" "$@"; }
 
 if [[ "$DRY_RUN" != 1 ]] && ! has setup; then
@@ -74,20 +92,39 @@ if has setup; then
     nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
     # vLLM >= 0.18 wheels need a recent driver; pick a box whose driver supports CUDA >= 12.9
     # (RunPod: filter "CUDA version" 12.9 or 13.x).
-    nvidia-smi | grep -o "CUDA Version: [0-9.]*" || true
+    # torch 2.13 / vLLM 0.27 wheels are built for CUDA 13: the driver must support CUDA >= 13.0
+    # (RunPod: filter "CUDA version" 13.0).
+    CUDA_DRV=$(nvidia-smi | grep -o "CUDA Version: [0-9.]*" | grep -o "[0-9][0-9.]*" || echo 0)
+    echo "driver supports CUDA $CUDA_DRV"
+    if [[ "${CUDA_DRV%%.*}" -lt 13 && "${ALLOW_OLD_DRIVER:-0}" != 1 ]]; then
+      echo "This driver supports CUDA $CUDA_DRV; the pinned torch needs >= 13.0. Rent a box with a newer driver (or ALLOW_OLD_DRIVER=1)." >&2
+      exit 1
+    fi
+    # MuJoCo loads the EGL backend on import when MUJOCO_GL=egl, so libEGL must be present.
+    if ! ldconfig -p 2>/dev/null | grep -q "libEGL.so.1"; then
+      if [[ $(id -u) == 0 ]] && command -v apt-get >/dev/null; then
+        apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libegl1 libgl1 >/dev/null || true
+      else
+        echo "libEGL not found and can't apt-get it; validation videos will be off" >&2
+      fi
+    fi
+    FREE_GB=$(df -BG --output=avail "$(dirname "$WORK")" 2>/dev/null | tail -1 | tr -dc 0-9 || echo 0)
+    [[ "${FREE_GB:-0}" -ge 250 ]] || echo "WARNING: ${FREE_GB} GB free under $WORK; calibration + four models need ~250 GB with checkpoint cleanup on, ~400 GB with KEEP_CKPT=1" >&2
   fi
   command -v uv >/dev/null || run bash -c "curl -LsSf https://astral.sh/uv/install.sh | sh"
   export PATH="$HOME/.local/bin:$PATH"
   [[ -x "$VENV/bin/python" ]] || run uv venv --python 3.12 "$VENV"
   export UV_LINK_MODE=copy
   # verl 0.9 is the first release whose vLLM (>= 0.18) serves Qwen3.5; one stack for every model.
-  run env VIRTUAL_ENV="$VENV" uv pip install "verl[vllm]==$VERL_VERSION" "huggingface_hub>=0.30" hydra-core pyyaml wandb \
+  # flash-linear-attention: Triton kernels for Qwen3.5's Gated DeltaNet layers (else a slow torch loop).
+  run env VIRTUAL_ENV="$VENV" uv pip install "verl[vllm]==$VERL_VERSION" "vllm==$VLLM_VERSION" \
+    "transformers==$TRANSFORMERS_VERSION" flash-linear-attention "huggingface_hub>=0.30" hydra-core pyyaml wandb \
     -e "$RL[video,dev]"
   # flash-attn has no PyPI wheels; use a prebuilt one if given (FLASH_ATTN_WHEEL=url matching the
   # installed torch/CUDA/python), else train without remove-padding (same results, slower).
   if [[ -n "${FLASH_ATTN_WHEEL:-}" ]]; then run env VIRTUAL_ENV="$VENV" uv pip install "flash-attn @ $FLASH_ATTN_WHEEL"; fi
   run bash "$RL/scripts/fetch_assets.sh"
-  [[ -x "$VENV/bin/python" ]] && PY="$VENV/bin/python"
+  use_venv
   [[ "$DRY_RUN" == 1 ]] || SWEEP meta "$CONFIG" --out "$META" --set "timing.setup_s=$(( $(now) - t0 ))"
 fi
 
@@ -96,10 +133,17 @@ if [[ "$DRY_RUN" != 1 ]]; then
   "$PY" -c "import flash_attn" 2>/dev/null || FLASH_OK=0
   SWEEP meta "$CONFIG" --out "$META" --set "flash_attn_available=$FLASH_OK"
 fi
-EXTRA_RMPAD=()
+FLASH_ARGS=()
 if [[ "$FLASH_OK" == 0 ]]; then
-  echo "flash-attn not installed: remove-padding off for this run (slower; recorded in run_meta.json)"
-  EXTRA_RMPAD=(model.use_remove_padding=False)
+  echo "flash-attn not installed: SDPA attention, remove-padding off (slower, same results; recorded in run_meta.json)"
+  FLASH_ARGS=(--no-flash-attn)
+fi
+
+# MuJoCo with MUJOCO_GL=egl fails on import if EGL can't load; without rendering only the
+# validation videos are lost.
+if [[ "$DRY_RUN" != 1 && "$MUJOCO_GL" == egl ]] && ! "$PY" -c "import mujoco" 2>/dev/null; then
+  echo "MuJoCo can't load EGL here: MUJOCO_GL=disable (no validation videos)" >&2
+  export MUJOCO_GL=disable
 fi
 
 # ---- data --------------------------------------------------------------------------------------
@@ -136,9 +180,9 @@ fi
 SFT_DIR="$OUT/sft"
 if has sft; then
   t0=$(now)
-  mapfile -t SFT_ARGS < <(SWEEP sft-args "$CONFIG" --data "$SFT_DATA" --out "$SFT_DIR" --logger "$LOGGER" --gpus "$NGPUS")
+  mapfile -t SFT_ARGS < <(SWEEP sft-args "$CONFIG" --data "$SFT_DATA" --out "$SFT_DIR" --logger "$LOGGER" --gpus "$NGPUS" "${FLASH_ARGS[@]}")
   run "$VENV/bin/torchrun" --standalone --nnodes=1 --nproc_per_node="$NGPUS" -m verl.trainer.sft_trainer \
-    "${SFT_ARGS[@]}" "${EXTRA_RMPAD[@]}" 2>&1 | tee "$OUT/sft.log"
+    "${SFT_ARGS[@]}" 2>&1 | tee "$OUT/sft.log"
   if [[ "$DRY_RUN" != 1 ]]; then
     SFT_STEPS=$(cat "$SFT_DIR/latest_checkpointed_iteration.txt" 2>/dev/null || ls -d "$SFT_DIR"/global_step_* | sed 's/.*_//' | sort -n | tail -1)
     DT=$(( $(now) - t0 ))
@@ -156,10 +200,8 @@ if has grpo; then
   t0=$(now)
   eval "$(SWEEP grpo-env "$CONFIG" --model "$SFT_HF" --data "$RL_DATA" --out "$GRPO_DIR")"
   export NGPUS LOGGER PROJECT_NAME=rua_sweep
-  mapfile -t GRPO_ARGS < <(SWEEP grpo-args "$CONFIG")
-  RMPAD_GRPO=()
-  [[ "$FLASH_OK" == 1 ]] || RMPAD_GRPO=(actor_rollout_ref.model.use_remove_padding=False)
-  run bash "$RL/scripts/train_grpo.sh" "${GRPO_ARGS[@]}" "${RMPAD_GRPO[@]}" 2>&1 | tee "$OUT/grpo.log"
+  mapfile -t GRPO_ARGS < <(SWEEP grpo-args "$CONFIG" "${FLASH_ARGS[@]}")
+  run bash "$RL/scripts/train_grpo.sh" "${GRPO_ARGS[@]}" 2>&1 | tee "$OUT/grpo.log"
   if [[ "$DRY_RUN" != 1 ]]; then
     STEP_S=$(SWEEP grpo-step-seconds "$OUT/grpo.log")
     SWEEP meta "$CONFIG" --out "$META" --set "timing.grpo_s=$(( $(now) - t0 ))" "timing.grpo_step_s=${STEP_S:-null}"
@@ -190,6 +232,13 @@ if has push; then
       URL=$(SWEEP push "$FINAL" --repo "$REPO_ID" --meta "$META")
       SWEEP meta "$CONFIG" --out "$META" --set "hf_commit_url=\"$URL\""
       echo "pushed: $URL"
+      # The merged model is on Hugging Face now. Drop the optimizer-state checkpoints (~40 GB for
+      # 1.5B) but keep the SFT model, for SFT-only evals.
+      if [[ "${KEEP_CKPT:-0}" != 1 ]]; then
+        rm -rf "$GRPO_DIR"
+        find "$SFT_DIR" -mindepth 2 -maxdepth 2 ! -name huggingface -exec rm -rf {} + 2>/dev/null || true
+        echo "removed GRPO and SFT training checkpoints (KEEP_CKPT=1 keeps them); SFT model kept at $SFT_HF"
+      fi
     fi
   fi
 fi
