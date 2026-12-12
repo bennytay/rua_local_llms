@@ -77,7 +77,21 @@ def check(cfg: dict) -> list[str]:
 # ---- verl arguments ----------------------------------------------------------------------------
 
 
-def sft_args(cfg: dict, data: str, out: str, project: str = "rua_sweep", logger: str = "['console','wandb']", gpus: int = 1) -> list[str]:
+def attn_args(prefix: str, flash_attn: bool) -> list[str]:
+    """Overrides for a box without flash-attn.
+
+    verl loads every model with `attn_implementation=flash_attention_2` unless told otherwise, so
+    without the flash_attn package the model load fails. Fall back to PyTorch SDPA, and turn
+    remove-padding off: packed sequences are only kept apart by flash-attn's varlen kernels.
+    """
+    if flash_attn:
+        return []
+    return [f"{prefix}.use_remove_padding=False", f"+{prefix}.override_config.attn_implementation=sdpa"]
+
+
+def sft_args(
+    cfg: dict, data: str, out: str, project: str = "rua_sweep", logger: str = "['console','wandb']", gpus: int = 1, flash_attn: bool = True
+) -> list[str]:
     s = cfg["sft"]
     args = [
         f"data.train_files={data}/train.parquet",
@@ -114,7 +128,7 @@ def sft_args(cfg: dict, data: str, out: str, project: str = "rua_sweep", logger:
         args += [f"+data.apply_chat_template_kwargs.{k}={json.dumps(v)}" for k, v in kw.items()]
         if "enable_thinking" in kw:
             args.append(f"data.enable_thinking_default={kw['enable_thinking']}")
-    return args
+    return args + attn_args("model", flash_attn)
 
 
 def grpo_env(cfg: dict, model: str, data: str, out: str) -> dict[str, str]:
@@ -140,7 +154,7 @@ def grpo_env(cfg: dict, model: str, data: str, out: str) -> dict[str, str]:
     }
 
 
-def grpo_args(cfg: dict) -> list[str]:
+def grpo_args(cfg: dict, flash_attn: bool = True) -> list[str]:
     """Hydra overrides appended to train_grpo.sh's own."""
     g = cfg["grpo"]
     args = [
@@ -151,7 +165,7 @@ def grpo_args(cfg: dict) -> list[str]:
     ]
     kw = cfg.get("chat_template_kwargs") or {}
     args += [f"+data.apply_chat_template_kwargs.{k}={json.dumps(v)}" for k, v in kw.items()]
-    return args
+    return args + attn_args("actor_rollout_ref.model", flash_attn)
 
 
 # ---- metadata ----------------------------------------------------------------------------------
@@ -277,15 +291,19 @@ def validate(paths: list[str], verl_config_dir: str | None) -> int:
         if verl_config_dir:
             from hydra import compose, initialize_config_dir
 
-            sft = sft_args(cfg, "/data/sft", "/ckpt/sft")
             env = grpo_env(cfg, cfg["model"], "/data/rl", "/ckpt/grpo")
-            grpo = _train_grpo_overrides(env) + grpo_args(cfg)
             try:
                 with initialize_config_dir(config_dir=os.path.abspath(verl_config_dir), version_base=None):
-                    compose("sft_trainer_engine", overrides=sft)
-                    c = compose("ppo_trainer", overrides=grpo)
-                    assert c.actor_rollout_ref.rollout.multi_turn.format == cfg["tool_format"]
-                    assert c.trainer.total_training_steps == cfg["grpo"]["steps"]
+                    for fa in (True, False):  # with and without flash-attn on the box
+                        s = compose("sft_trainer_engine", overrides=sft_args(cfg, "/data/sft", "/ckpt/sft", flash_attn=fa))
+                        c = compose("ppo_trainer", overrides=_train_grpo_overrides(env) + grpo_args(cfg, flash_attn=fa))
+                        assert c.actor_rollout_ref.rollout.multi_turn.format == cfg["tool_format"]
+                        assert c.trainer.total_training_steps == cfg["grpo"]["steps"]
+                        rmpad = cfg["use_remove_padding"] and fa
+                        assert s.model.use_remove_padding == rmpad and c.actor_rollout_ref.model.use_remove_padding == rmpad
+                        if not fa:
+                            assert s.model.override_config.attn_implementation == "sdpa"
+                            assert c.actor_rollout_ref.model.override_config.attn_implementation == "sdpa"
             except Exception as e:
                 errs.append(f"verl rejected the overrides: {type(e).__name__}: {e}")
         print(f"{'OK ' if not errs else 'BAD'} {p}" + "".join(f"\n    {e}" for e in errs))
@@ -342,6 +360,7 @@ def main() -> None:
     s.add_argument("--project", default="rua_sweep")
     s.add_argument("--logger", default="['console','wandb']")
     s.add_argument("--gpus", type=int, default=1)
+    s.add_argument("--no-flash-attn", action="store_true", help="box has no flash_attn: SDPA, remove-padding off")
     s = sub.add_parser("grpo-env")
     s.add_argument("config")
     s.add_argument("--model", required=True)
@@ -349,6 +368,7 @@ def main() -> None:
     s.add_argument("--out", required=True)
     s = sub.add_parser("grpo-args")
     s.add_argument("config")
+    s.add_argument("--no-flash-attn", action="store_true", help="box has no flash_attn: SDPA, remove-padding off")
     s = sub.add_parser("validate")
     s.add_argument("configs", nargs="+")
     s.add_argument("--verl-config-dir", help="verl/trainer/config of the installed verl, to compose the overrides")
@@ -379,12 +399,12 @@ def main() -> None:
         else:
             print(json.dumps(cfg, indent=2))
     elif a.cmd == "sft-args":
-        print("\n".join(sft_args(load(a.config), a.data, a.out, a.project, a.logger, a.gpus)))
+        print("\n".join(sft_args(load(a.config), a.data, a.out, a.project, a.logger, a.gpus, flash_attn=not a.no_flash_attn)))
     elif a.cmd == "grpo-env":
         for k, v in grpo_env(load(a.config), a.model, a.data, a.out).items():
             print(f"export {k}={v!r}".replace("'", ""))
     elif a.cmd == "grpo-args":
-        print("\n".join(grpo_args(load(a.config))))
+        print("\n".join(grpo_args(load(a.config), flash_attn=not a.no_flash_attn)))
     elif a.cmd == "validate":
         sys.exit(validate(a.configs, a.verl_config_dir))
     elif a.cmd == "meta":

@@ -62,6 +62,23 @@ def test_train_grpo_overrides_are_read_from_the_script():
     assert any(o.startswith("actor_rollout_ref.rollout.multi_turn.format=") for o in ov)
 
 
+@pytest.mark.parametrize("run", ["qwen2.5-1.5b", "lfm2.5-1.2b"])
+def test_no_flash_attn_falls_back_to_sdpa(run):
+    # verl loads models with flash_attention_2 by default; without flash_attn both stages must ask
+    # for SDPA and stop packing sequences (later Hydra overrides win, so these come last).
+    cfg = sweep.load(REPO / f"configs/{run}.yaml")
+    for args, prefix in ((sweep.sft_args(cfg, "d", "o", flash_attn=False), "model"), (sweep.grpo_args(cfg, flash_attn=False), "actor_rollout_ref.model")):
+        assert args[-2:] == [f"{prefix}.use_remove_padding=False", f"+{prefix}.override_config.attn_implementation=sdpa"]
+    assert not any("attn_implementation" in a for a in sweep.sft_args(cfg, "d", "o") + sweep.grpo_args(cfg))
+
+
+def test_train_grpo_uses_the_given_python():
+    script = (REPO / "code/rl_training_so101/scripts/train_grpo.sh").read_text()
+    assert '"$PYTHON" -m so101_rl.train' in script and "\npython " not in script
+    h100 = (REPO / "scripts/train_h100.sh").read_text()
+    assert 'PYTHON="$VENV/bin/python"' in h100 and 'vllm==$VLLM_VERSION' in h100
+
+
 def test_cost_table_without_calibration():
     table = sweep.cost_table(None, 2.69, 25, 2900)
     assert "ESTIMATE" in table and "all four" in table
@@ -220,6 +237,22 @@ def test_verl_parser(fmt, render):
     assert "ok" in content
     _, none = asyncio.run(parser.extract_tool_calls(tok.encode("Done, the cube is lifted.")))
     assert none == []
+
+
+def test_qwen3_coder_needs_tool_schemas():
+    # preflight must pass the schemas, as GRPO does: without them numbers come back as strings
+    pytest.importorskip("verl")
+    from verl.experimental.agent_loop.tool_parser import ToolParser
+    from verl.tools.schemas import OpenAIFunctionToolSchema
+
+    from so101_rl.prompts import TOOL_SCHEMAS
+
+    tok = _FakeTok()
+    parser = ToolParser.get_tool_parser("qwen3_coder", tok)
+    text = "<tool_call>\n<function=move_to>\n<parameter=x>\n21.5\n</parameter>\n<parameter=y>\n-3.0\n</parameter>\n<parameter=z>\n6.0\n</parameter>\n</function>\n</tool_call>"
+    schemas = [OpenAIFunctionToolSchema.model_validate(t) for t in TOOL_SCHEMAS]
+    _, calls = asyncio.run(parser.extract_tool_calls(tok.encode(text), schemas))
+    assert json.loads(calls[0].arguments) == {"x": 21.5, "y": -3.0, "z": 6.0}
 
 
 def _hermes_tokenizer():
