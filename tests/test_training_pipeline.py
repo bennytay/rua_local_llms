@@ -440,3 +440,29 @@ def test_json_messages_sft_dataset(tmp_path):
     trained = "".join(tok.convert_ids_to_tokens(item["input_ids"][item["loss_mask"].bool()].tolist()))
     assert '"name": "close_gripper", "arguments": {}' in trained  # no {"x": null, ...}
     assert "holding cube" not in trained  # observations are not trained on
+
+
+def test_grpo_checkpoints_skip_the_optimizer_and_the_loader_runs_in_process():
+    cfg = sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")
+    args = sweep.grpo_args(cfg)
+    assert "data.dataloader_num_workers=0" in args
+    assert "actor_rollout_ref.actor.checkpoint.save_contents=[model,extra]" in args
+    cfg["grpo"]["speed"]["save_optimizer"] = True
+    assert "actor_rollout_ref.actor.checkpoint.save_contents=[model,optimizer,extra]" in sweep.grpo_args(cfg)
+    # SFT keeps only the Hugging Face copy, which is what GRPO and the push read.
+    assert "checkpoint.save_contents=[extra,hf_model]" in sweep.sft_args(cfg, "d", "o")
+
+
+def test_a_shutdown_error_after_the_last_saved_step_counts_as_finished(tmp_path):
+    log = tmp_path / "grpo.log"
+    ckpt = tmp_path / "grpo"
+    (ckpt / "global_step_3" / "actor").mkdir(parents=True)
+    (ckpt / "latest_checkpointed_iteration.txt").write_text("3")
+    line = "(SO101TaskRunner pid=1) step:{n} - global_seqlen/min:1 - timing_s/gen:5.0 - timing_s/step:{t} - x:1\n"
+    log.write_text("".join(line.format(n=n, t=100 + n) for n in (1, 2, 3)) + "RuntimeError: DataLoader worker (pid 9) is killed by signal: Killed.\n")
+    assert sweep.grpo_last_step(log) == 3
+    assert sweep.grpo_finished(log, ckpt)
+    # A crash two steps after the last save is a real failure.
+    log.write_text("".join(line.format(n=n, t=100 + n) for n in (1, 2, 3, 4, 5)))
+    assert not sweep.grpo_finished(log, ckpt)
+    assert not sweep.grpo_finished(log, tmp_path / "missing")

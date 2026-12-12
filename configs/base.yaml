@@ -50,4 +50,5 @@ grpo:
     gradient_checkpointing: false
     max_token_len: 16384              # tokens per GPU micro-batch in log-prob and update passes
     sim_workers: auto                 # agent-loop worker processes (each runs MuJoCo for its episodes); auto = CPUs - 4, 8..32
+    save_optimizer: false             # true = checkpoints also hold the AdamW state (3x the size and save time); only a resumed run needs it
     ref_param_offload: false          # only matters when kl_coef > 0: keep the reference model on the GPU
