@@ -79,6 +79,15 @@ def test_train_grpo_uses_the_given_python():
     assert 'PYTHON="$VENV/bin/python"' in h100 and 'vllm==$VLLM_VERSION' in h100
 
 
+def test_sim_is_the_pinned_so101():
+    # training and eval must use the SO-101 MJCF from one Menagerie commit (not an SO-100 model)
+    fetch = (REPO / "code/rl_training_so101/scripts/fetch_assets.sh").read_text()
+    assert "robotstudio_so101" in fetch and 'MENAGERIE_REF="${MENAGERIE_REF:-526cc497b73413ecd990200b926be9357c6e6b26}"' in fetch
+    from so101_rl.sim.env import DEFAULT_MODEL_PATH
+
+    assert DEFAULT_MODEL_PATH.parent.name == "robotstudio_so101" and DEFAULT_MODEL_PATH.name == "so101.xml"
+
+
 def test_cost_table_without_calibration():
     table = sweep.cost_table(None, 2.69, 25, 2900)
     assert "ESTIMATE" in table and "all four" in table
