@@ -1,7 +1,7 @@
-# Training the sweep on a rented H100
+# Training the sweep on a rented GPU
 
-Every model gets the same recipe: SFT on teacher episodes, then GRPO in the MuJoCo sim, with the
-same data, prompts, tools, rewards and hyperparameters. Only the model, its tool-call format and its
+Every model gets the same recipe: SFT on teacher episodes, then a short GRPO top-up in the MuJoCo
+sim for the models that need it, with the same data, prompts, tools, rewards and hyperparameters. Only the model, its tool-call format and its
 chat template differ (`configs/<model>.yaml`; shared settings in `configs/base.yaml`).
 
 | run | model | tool-call format | verl parser | notes |
@@ -11,7 +11,7 @@ chat template differ (`configs/<model>.yaml`; shared settings in `configs/base.y
 | `lfm2.5-1.2b` | LiquidAI/LFM2.5-1.2B-Instruct | Pythonic list | `rua_lfm2` (ours) | remove-padding off; untested in verl |
 | `functiongemma-270m` | google/functiongemma-270m-it | FunctionGemma | `rua_functiongemma` (ours) | gated: accept the licence on HF |
 | `qwen3-0.6b` | Qwen/Qwen3-0.6B | hermes JSON | `hermes` | fallback if LFM2.5 fails |
-| `calib_qwen2.5-1.5b` | Qwen2.5-1.5B | | | 20 SFT + 10 GRPO steps, to measure step times |
+| `calib_qwen2.5-1.5b` | Qwen2.5-1.5B | | | 10 SFT + 3 GRPO steps, to measure step times |
 
 ## Model support (checked 10 Dec 2026)
 
@@ -44,18 +44,26 @@ chat template differ (`configs/<model>.yaml`; shared settings in `configs/base.y
    package and the SO-101 MJCF; checks the driver, installs libEGL if missing, warns on a small disk.
    Every later stage, including `train_grpo.sh`, runs on the venv's Python.
 2. **data:** teacher episodes for SFT (`scripts/make_teacher_data.py`, shared by every run) and the
-   GRPO episode list (8192 train, 128 val).
+   GRPO episode list (1024 train, 128 val).
 3. **preflight:** with the real tokenizer, renders teacher episodes through the chat template,
    parses them back with the GRPO parser, and builds verl's SFT examples (verl's own check that
    per-message rendering equals whole-conversation rendering). Fails before any GPU work if a
    template or parser is wrong.
-4. **sft:** `verl.trainer.sft_trainer`, 2 epochs, lr 1e-5, loss on assistant turns only.
-5. **grpo:** `code/rl_training_so101/scripts/train_grpo.sh` from the SFT model, 100 steps of 64
-   episodes x 8 rollouts.
+4. **sft:** `verl.trainer.sft_trainer`, 1 epoch, lr 1e-5, loss on assistant turns only. With the
+   `push` stage the SFT model goes straight to `<you>/rua-<run_id>-sft`, so it can be evaluated
+   before deciding whether the model needs GRPO.
+5. **grpo:** `code/rl_training_so101/scripts/train_grpo.sh` from the SFT model: at most 30 steps of
+   32 episodes x 8 rollouts, validation every 5 steps, and an early stop once every task's
+   validation success is at least 93% twice in a row. On a box without the SFT checkpoint,
+   `SFT_FROM=<you>/rua-<run_id>-sft` downloads it.
 6. **merge:** the last GRPO actor into a Hugging Face model.
-7. **push:** a private HF repo `<you>/rua-<run_id>` with `run_meta.json`. After a successful push
-   the GRPO checkpoint and the SFT optimizer state are deleted (about 40 GB for 1.5B); the SFT
-   model's `huggingface/` folder stays for SFT-only evals. `KEEP_CKPT=1` keeps everything.
+7. **push:** a private HF repo `<you>/rua-<run_id>` with `run_meta.json`. After each successful push
+   the matching training checkpoints are deleted (about 40 GB for 1.5B); the SFT model's
+   `huggingface/` folder stays. `KEEP_CKPT=1` keeps everything.
+
+GRPO is a top-up, not the main course: train SFT for every model
+(`STAGES=setup,data,preflight,sft,push`), evaluate, and run GRPO only where SFT misses the bar
+(`STAGES=setup,data,grpo,merge,push SFT_FROM=...`).
 
 `run_meta.json` records the git commit (the script refuses to run on uncommitted changes unless
 `ALLOW_DIRTY=1`), the resolved config, package versions, GPU, seconds per SFT and GRPO step, and
@@ -67,41 +75,53 @@ its grasp episodes miss the cube on purpose and recover, so the data also shows 
 `configs/base.yaml`), but they are off by default: zero-shot Claude solved only 27% of lift episodes
 in the repo's benchmark at about $0.07 each, so scripted data is the cheaper start.
 
-## Cost
+## Cost and speed
 
-Before calibration, the cost is estimated at about **$31 for all four models** on one H100 SXM at
-$2.69/h (RunPod community cloud), roughly 2-4 hours a model. These numbers are a guess (about
-110 s per GRPO step for 1.5B, from rollout and token counts); no step time has been measured yet.
-Without flash-attn (see below) expect up to 1.5x more. The calibration run costs about $2-3
-(about an hour including setup and data).
+The 12 Dec 2026 calibration (1.5B, secure H100, no flash-attn, 64 x 8 rollouts) measured 9-10 s per
+SFT step and 266-342 s per GRPO step: generation 25-31 s, old log-probs 52-65 s, reference model
+50-74 s, actor update 138-170 s. The GPU was about 5% busy (MFU) in every training pass and memory
+was at the 80 GB limit, so the time was overhead, not compute. The defaults now remove it; they
+are in `configs/base.yaml` and none has been timed on a GPU yet:
 
-| model | GRPO h | total h | cost at $2.69/h |
-|---|---|---|---|
-| qwen2.5-1.5b | 3.2 | 3.7 | $10 |
-| qwen3.5-0.8b | 2.2 | 2.7 | $7 |
-| lfm2.5-1.2b | 2.7 | 3.2 | $9 |
-| functiongemma-270m | 1.5 | 1.9 | $5 |
+| setting | what it does | calibration evidence |
+|---|---|---|
+| `grpo.kl_coef: 0` | no KL term, so verl builds no reference model | reference pass was 50-74 s per step |
+| `grpo.speed.bypass_old_log_prob` | vLLM's rollout log-probs are the old log-probs | old-log-prob pass was 52-65 s; rollout and actor probabilities agreed (Pearson 0.998, KL < 1e-4) |
+| `grpo.speed.fused_kernels` | lm_head, log-prob and entropy in 512-token chunks, never a full 152k-vocab logits tensor | 16384-token micro-batches ran out of memory on those logits |
+| `grpo.speed.max_token_len: 16384` | larger micro-batches (was 8192) | about 100 micro-batches per pass at 8192 |
+| `grpo.speed.gradient_checkpointing: false`, `sft.gradient_checkpointing: false` | no recompute in the backward pass | |
+| `grpo.speed.sim_workers: auto` | one agent-loop process per spare CPU (8 to 32) | sim tool calls were 5-7 s of each episode, generation 2-4 s |
+| flash-attn wheel (setup) | remove-padding and flash kernels | none was installed |
+| `grpo.batch_size: 32`, `steps: 30`, `early_stop` | 256 rollouts per step, 2 optimizer updates per step, stop when the bar holds | 20 SFT steps already gave 100 / 100 / 98% on reach / lift / place |
 
-After calibration, `python scripts/sweep.py cost --calib $WORK/runs/calib_qwen2.5-1.5b/run_meta.json --rate <your $/h>`
-prints the same table from the measured step times (train_h100.sh prints it at the end of the
-calibration run).
+To switch one back on the box without editing a file:
+`RUA_SET="grpo.speed.fused_kernels=false,grpo.speed.max_token_len=8192" bash scripts/train_h100.sh ...`
+(the override is recorded in `run_meta.json`). If GRPO runs out of memory, lower `max_token_len`
+first, then turn `gradient_checkpointing` on. Fused kernels are marked experimental in verl; LFM2.5
+and FunctionGemma go through verl's generic path, which is the first thing to switch off if their
+GRPO fails to start.
+
+The calibration run (10 SFT + 3 GRPO steps, early stop off) re-measures all of this in about 15
+minutes; `run_meta.json` gets the seconds per step and per phase (`timing.grpo_phases_s`), and
+`python scripts/sweep.py cost --calib $WORK/runs/calib_qwen2.5-1.5b/run_meta.json --rate <your $/h>`
+turns them into a cost per model.
 
 ## Rent and launch (RunPod)
 
-**Which GPU.** An H100 SXM 80GB on Community Cloud ($2.69/h in December 2026) is the cheapest per
-finished run: GRPO time is mostly rollout decoding, which scales with memory bandwidth. Fallback:
-H100 NVL ($3.19/h). Avoid cards with 32 GB or less (1.5B training needs ~24 GB for fp32 weights,
-gradients and Adam, plus vLLM's share).
+**Which GPU.** With GRPO cut to a short top-up, a run is an hour or less, so the cheapest card
+that fits wins. 1.5B: an 80 GB card (A100 80 GB at $1.39/h or H100 at $2.69/h on Community Cloud,
+December 2026). 1.2B and smaller: a 24 GB RTX 4090 ($0.34/h) should fit, but that is an estimate
+until one run has been measured. Filter for CUDA 13.0 or newer.
 
 1. **Accounts** (laptop). A Hugging Face **write** token (`HF_TOKEN`); accept the licence on
    huggingface.co/google/functiongemma-270m-it with the same account. Optional: a W&B key. The repo
    is private: a GitHub fine-grained token with read-only Contents access to it.
-2. **Rent the pod.** Pods > H100 SXM, template "RunPod PyTorch" (the script builds its own venv),
+2. **Rent the pod.** Pods > the GPU above, template "RunPod PyTorch" (the script builds its own venv),
    **filter CUDA version 13.0** (the pinned torch needs it; setup stops on an older driver),
-   **300 GB** volume at `/workspace` (calibration + four models peak at about 250 GB with the
-   default checkpoint cleanup), expose SSH. Other clouds work the same way: Ubuntu, a CUDA 13
-   driver, 300 GB disk (set `WORK=` to a path on it).
-3. **Calibration run** (about an hour, $2-3: ~20 min setup, ~5 min data, ~30 min training):
+   **60 GB** volume at `/workspace` (one run peaks near 45 GB before its checkpoints are cleaned
+   up), expose SSH. Other clouds work the same way: Ubuntu, a CUDA 13 driver, 60 GB disk (set
+   `WORK=` to a path on it).
+3. **Calibration run** (about 15 minutes: ~5 min setup, ~4 min data, ~5 min training):
 
    ```bash
    ssh root@<pod>          # or the web terminal
@@ -113,20 +133,23 @@ gradients and Adam, plus vLLM's share).
    ```
 
    It ends with the measured seconds per step and the cost table. Before going on, check:
-   `timing.grpo_step_s` in `run_meta.json` (estimate: ~110 s); the step-0 validation in
-   `grpo.log` (`val_before_train`: the 20-step SFT model on 128 held-out seeds, should be well above
-   zero on reach); and `so101_train/*/success` moving over the 10 steps.
-4. **Run the four models** on the same box, one after another (setup is a quick no-op the second
-   time, data is reused):
+   `timing.grpo_step_s` and `timing.grpo_phases_s` in `run_meta.json` (was 266-342 s at twice the
+   rollouts), `flash_attn_available`, and the step-0 validation in `grpo.log`
+   (`val_before_train`: the 10-step SFT model on 128 held-out seeds, should be well above zero on
+   reach).
+4. **Run the models** back to back with the queue. Setup runs once, a failed run doesn't stop the
+   others, and the pod stops itself when the queue ends (`AUTO_STOP=stop`, the default;
+   `terminate` deletes the pod and volume only if every run was pushed; `none` leaves it running):
 
    ```bash
-   for m in qwen2.5-1.5b qwen3.5-0.8b lfm2.5-1.2b functiongemma-270m; do
-     bash scripts/train_h100.sh configs/$m.yaml || echo "$m failed" >> failed.txt
-   done
+   STAGES=setup,data,preflight,sft,push nohup bash scripts/train_queue.sh \
+     configs/lfm2.5-1.2b.yaml configs/qwen3.5-0.8b.yaml configs/functiongemma-270m.yaml > /workspace/queue.log 2>&1 &
    ```
 
-   Each run lands in a private HF repo `<you>/rua-<model>` with `run_meta.json`.
-5. **Stop the pod** when the loop ends. Delete the volume once the models are on HF.
+   Each SFT model lands in a private HF repo `<you>/rua-<model>-sft`, each GRPO model in
+   `<you>/rua-<model>`, both with `run_meta.json`. Per-run logs are in `$WORK/queue/`.
+5. **Check the pod stopped.** A stopped pod still bills its volume: terminate it once the models
+   are on HF.
 6. **Evaluate on the laptop** (100 seeds per task is the bar):
 
    ```bash
@@ -139,16 +162,16 @@ gradients and Adam, plus vLLM's share).
    Results land in `results/<run_id>/<label>.jsonl`, which the analysis notebook reads.
 
 **flash-attn.** It has no PyPI wheels, and verl loads models with flash-attention unless told
-otherwise. Without it the script asks for PyTorch SDPA and turns remove-padding off (same results,
-slower; `flash_attn_available` in `run_meta.json`). To use it, pass a prebuilt wheel built for
-torch 2.13, CUDA 13 and Python 3.12: `FLASH_ATTN_WHEEL=<url> bash scripts/train_h100.sh ...`.
-verl 0.9's trainer still imports flash-attn's padding helpers on every GRPO step, so without the
-wheel the GRPO stage first runs `scripts/patch_verl.py`, which points verl at its own pure-PyTorch
-copy of those helpers.
+otherwise. Setup installs a community prebuilt wheel when the stack is torch 2.13 + cu130/cu132 +
+Python 3.12 (`FLASH_ATTN_WHEEL=<url>` picks another, `FLASH_ATTN_WHEEL=none` skips it), then loads
+its compiled kernels to check it. If that fails, the script asks for PyTorch SDPA, turns
+remove-padding off (same results, slower; `flash_attn_available` in `run_meta.json`) and runs
+`scripts/patch_verl.py`, which points verl's padding helpers at its own pure-PyTorch copy.
 
-**GPU memory.** Log-prob and update passes use 8192 tokens per micro-batch
-(`MAX_TOKEN_LEN_PER_GPU`) with chunked entropy; 16384 ran out of memory on an 80 GB H100 (full
-152k-vocab logits, no remove-padding).
+**GPU memory.** Log-prob and update passes take `grpo.speed.max_token_len` tokens per micro-batch
+(16384). Before fused kernels, 16384 ran out of memory on an 80 GB H100 (full 152k-vocab logits),
+and the calibration ran at 8192 with 68 GB allocated. vLLM takes `grpo.rollout_gpu_mem_util` of
+the card (0.35).
 
 **MuJoCo rendering.** MuJoCo loads EGL on import. Setup installs `libegl1 libgl1` if they are
 missing; if EGL still can't load, the script sets `MUJOCO_GL=disable` and only the validation videos
@@ -159,6 +182,7 @@ are lost.
 ```bash
 python -m pytest tests/test_training_pipeline.py -q              # configs, teacher data, parsers
 DRY_RUN=1 bash scripts/train_h100.sh configs/qwen3.5-0.8b.yaml     # print every command
+DRY_RUN=1 bash scripts/train_queue.sh configs/qwen3.5-0.8b.yaml configs/lfm2.5-1.2b.yaml
 python scripts/sweep.py validate configs/q*.yaml configs/[lfc]*.yaml --verl-config-dir <site-packages>/verl/trainer/config
 python scripts/preflight.py configs/lfm2.5-1.2b.yaml --data data/sft/mix   # needs transformers + verl + HF access
 ```

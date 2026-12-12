@@ -58,6 +58,30 @@ def load(path: str | Path) -> dict:
     return cfg
 
 
+def load_run(path: str | Path) -> dict:
+    """A run's config with RUA_SET applied: comma-separated dotted.key=value pairs (JSON values).
+
+    For trying a setting on the box without editing a file, e.g.
+    RUA_SET="grpo.speed.fused_kernels=false,grpo.speed.max_token_len=8192". The values are part of
+    the resolved config, so run_meta.json records them.
+    """
+    cfg = load(path)
+    for item in filter(None, (x.strip() for x in os.environ.get("RUA_SET", "").split(","))):
+        key, sep, val = item.partition("=")
+        if not sep:
+            raise SystemExit(f"RUA_SET: expected key=value, got {item!r}")
+        node = cfg
+        *parents, leaf = key.strip().split(".")
+        for k in parents:
+            if not isinstance(node.get(k), dict):
+                raise SystemExit(f"RUA_SET: no section {k!r} in {key!r}")
+            node = node[k]
+        if leaf not in node:
+            raise SystemExit(f"RUA_SET: unknown key {key!r}")
+        node[leaf] = _parse_value(val.strip())
+    return cfg
+
+
 def check(cfg: dict) -> list[str]:
     errors = []
     for key in ("run_id", "model", "tool_format", "sft", "grpo"):
@@ -71,6 +95,10 @@ def check(cfg: dict) -> list[str]:
         errors.append("grpo.n_train is smaller than steps * batch_size (episodes would repeat)")
     if g and g["max_turns"] < cfg.get("max_actions", 20) + 1:
         errors.append("grpo.max_turns must be >= max_actions + 1")
+    if g and g["batch_size"] % g["mini_batch_size"]:
+        errors.append("grpo.batch_size must be a multiple of grpo.mini_batch_size")
+    if g and g["speed"]["max_token_len"] < g["max_prompt_length"] + g["max_response_length"]:
+        errors.append("grpo.speed.max_token_len must hold one whole episode (max_prompt_length + max_response_length)")
     return errors
 
 
@@ -106,7 +134,7 @@ def sft_args(
         "data.truncation=error",
         f"model.path={cfg['model']}",
         f"model.use_remove_padding={cfg['use_remove_padding']}",
-        "model.enable_gradient_checkpointing=True",
+        f"model.enable_gradient_checkpointing={bool(s.get('gradient_checkpointing', False))}",
         f"optim.lr={s['lr']}",
         f"optim.lr_warmup_steps_ratio={s['warmup_ratio']}",
         f"optim.lr_scheduler_type={s['scheduler']}",
@@ -151,7 +179,25 @@ def grpo_env(cfg: dict, model: str, data: str, out: str) -> dict[str, str]:
         "SAVE_FREQ": str(g["save_freq"]),
         "TEST_FREQ": str(g["test_freq"]),
         "MAX_CKPT_TO_KEEP": "1",
+        "MAX_TOKEN_LEN_PER_GPU": str(g["speed"]["max_token_len"]),
+        **early_stop_env(g),
     }
+
+
+def early_stop_env(g: dict) -> dict[str, str]:
+    """Read by so101_rl.train: end GRPO once validation success holds above the bar."""
+    es = g.get("early_stop") or {}
+    if es.get("success") is None:
+        return {}
+    return {"SO101_EARLY_STOP_SUCCESS": str(es["success"]), "SO101_EARLY_STOP_PATIENCE": str(es.get("patience", 2))}
+
+
+def sim_workers(value) -> int:
+    """Agent-loop worker processes. Each runs the MuJoCo episodes assigned to it, and the sim is the
+    larger part of rollout time (calibration: 5-7 s of tool calls vs 2-4 s of generation per episode)."""
+    if value in (None, "auto"):
+        return max(8, min(32, (os.cpu_count() or 8) - 4))
+    return int(value)
 
 
 def grpo_args(cfg: dict, flash_attn: bool = True) -> list[str]:
@@ -162,6 +208,20 @@ def grpo_args(cfg: dict, flash_attn: bool = True) -> list[str]:
         f"trainer.total_training_steps={g['steps']}",
         f"actor_rollout_ref.rollout.multi_turn.format={cfg['tool_format']}",
         f"actor_rollout_ref.model.use_remove_padding={cfg['use_remove_padding']}",
+    ]
+    sp = g["speed"]
+    use_kl = float(g["kl_coef"]) > 0
+    args += [
+        # No KL term means verl never builds the reference model (need_reference_policy).
+        f"actor_rollout_ref.actor.use_kl_loss={use_kl}",
+        f"actor_rollout_ref.ref.fsdp_config.param_offload={bool(sp['ref_param_offload'])}",
+        f"actor_rollout_ref.model.enable_gradient_checkpointing={bool(sp['gradient_checkpointing'])}",
+        f"actor_rollout_ref.model.use_fused_kernels={bool(sp['fused_kernels'])}",
+        f"actor_rollout_ref.rollout.agent.num_workers={sim_workers(sp['sim_workers'])}",
+        # Bypass mode takes old log-probs from the rollout (needs calculate_log_probs) and skips
+        # the actor's old_log_prob forward pass.
+        "actor_rollout_ref.rollout.calculate_log_probs=True",
+        f"algorithm.rollout_correction.bypass_mode={bool(sp['bypass_old_log_prob'])}",
     ]
     kw = cfg.get("chat_template_kwargs") or {}
     args += [f"+data.apply_chat_template_kwargs.{k}={json.dumps(v)}" for k, v in kw.items()]
@@ -239,6 +299,17 @@ def grpo_step_seconds(log: Path) -> float | None:
     return vals[len(vals) // 2]
 
 
+def grpo_phase_seconds(log: Path) -> dict[str, float]:
+    """Median seconds per GRPO step for each phase verl times (gen, old_log_prob, ref, update_actor, ...)."""
+    text = log.read_text(errors="ignore")
+    out = {}
+    for phase in ("gen", "old_log_prob", "ref", "adv", "update_actor", "update_weights", "step"):
+        vals = sorted(float(m) for m in re.findall(rf"timing_s/{phase}:([0-9.]+)", text))
+        if vals:
+            out[phase] = round(vals[len(vals) // 2], 2)
+    return out
+
+
 # ---- cost --------------------------------------------------------------------------------------
 
 
@@ -289,7 +360,7 @@ def cost_table(calib: dict | None, rate: float, setup_min: float, sft_episodes: 
 def validate(paths: list[str], verl_config_dir: str | None) -> int:
     bad = 0
     for p in paths:
-        cfg = load(p)
+        cfg = load_run(p)
         errs = check(cfg)
         if verl_config_dir:
             from hydra import compose, initialize_config_dir
@@ -302,6 +373,18 @@ def validate(paths: list[str], verl_config_dir: str | None) -> int:
                         c = compose("ppo_trainer", overrides=_train_grpo_overrides(env) + grpo_args(cfg, flash_attn=fa))
                         assert c.actor_rollout_ref.rollout.multi_turn.format == cfg["tool_format"]
                         assert c.trainer.total_training_steps == cfg["grpo"]["steps"]
+                        g, sp, arr = cfg["grpo"], cfg["grpo"]["speed"], c.actor_rollout_ref
+                        assert arr.actor.use_kl_loss == (float(g["kl_coef"]) > 0)
+                        assert arr.model.use_fused_kernels == bool(sp["fused_kernels"])
+                        assert arr.model.enable_gradient_checkpointing == bool(sp["gradient_checkpointing"])
+                        assert s.model.enable_gradient_checkpointing == bool(cfg["sft"].get("gradient_checkpointing", False))
+                        assert c.algorithm.rollout_correction.bypass_mode == bool(sp["bypass_old_log_prob"])
+                        assert arr.rollout.calculate_log_probs is True
+                        for tok in (arr.actor.ppo_max_token_len_per_gpu, arr.rollout.log_prob_max_token_len_per_gpu, arr.ref.log_prob_max_token_len_per_gpu):
+                            assert tok == sp["max_token_len"]
+                        assert arr.rollout.n == g["group_size"] and c.data.train_batch_size == g["batch_size"]
+                        assert arr.actor.ppo_mini_batch_size == g["mini_batch_size"]
+                        assert arr.rollout.agent.num_workers == sim_workers(sp["sim_workers"])
                         rmpad = cfg["use_remove_padding"] and fa
                         assert s.model.use_remove_padding == rmpad and c.actor_rollout_ref.model.use_remove_padding == rmpad
                         if not fa:
@@ -381,6 +464,7 @@ def main() -> None:
     s.add_argument("--set", nargs="*", default=[], help="dotted.key=value (JSON values allowed)")
     s = sub.add_parser("grpo-step-seconds")
     s.add_argument("log", type=Path)
+    s.add_argument("--phases", action="store_true", help="JSON of the median seconds per phase instead of the step time")
     s = sub.add_parser("push")
     s.add_argument("folder", type=Path)
     s.add_argument("--repo", required=True)
@@ -393,7 +477,7 @@ def main() -> None:
     a = p.parse_args()
 
     if a.cmd == "show":
-        cfg = load(a.config)
+        cfg = load_run(a.config)
         if a.get:
             v = cfg
             for k in a.get.split("."):
@@ -402,19 +486,22 @@ def main() -> None:
         else:
             print(json.dumps(cfg, indent=2))
     elif a.cmd == "sft-args":
-        print("\n".join(sft_args(load(a.config), a.data, a.out, a.project, a.logger, a.gpus, flash_attn=not a.no_flash_attn)))
+        print("\n".join(sft_args(load_run(a.config), a.data, a.out, a.project, a.logger, a.gpus, flash_attn=not a.no_flash_attn)))
     elif a.cmd == "grpo-env":
-        for k, v in grpo_env(load(a.config), a.model, a.data, a.out).items():
+        for k, v in grpo_env(load_run(a.config), a.model, a.data, a.out).items():
             print(f"export {k}={v!r}".replace("'", ""))
     elif a.cmd == "grpo-args":
-        print("\n".join(grpo_args(load(a.config), flash_attn=not a.no_flash_attn)))
+        print("\n".join(grpo_args(load_run(a.config), flash_attn=not a.no_flash_attn)))
     elif a.cmd == "validate":
         sys.exit(validate(a.configs, a.verl_config_dir))
     elif a.cmd == "meta":
-        write_meta(load(a.config), a.out, a.set)
+        write_meta(load_run(a.config), a.out, a.set)
     elif a.cmd == "grpo-step-seconds":
-        v = grpo_step_seconds(a.log)
-        print("" if v is None else f"{v:.2f}")
+        if a.phases:
+            print(json.dumps(grpo_phase_seconds(a.log), separators=(",", ":")))
+        else:
+            v = grpo_step_seconds(a.log)
+            print("" if v is None else f"{v:.2f}")
     elif a.cmd == "push":
         print(push(a.folder, a.repo, a.meta))
     elif a.cmd == "cost":
