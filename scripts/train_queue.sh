@@ -9,6 +9,7 @@
 # HF_TOKEN, ...). Setup runs once: later runs drop the setup stage. A failed run does not stop the
 # queue. Per-run logs go to $WORK/queue/<run_id>.log and a summary to $WORK/queue/summary.txt.
 #
+# MAX_MINUTES=<n> stops the pod after n minutes even if the queue is still going (spend guard).
 # AUTO_STOP (default "stop") says what happens to the pod when the queue ends, whatever the outcome:
 #   stop       stop the pod: the GPU is released, the volume is kept (and billed at the storage rate)
 #   terminate  delete the pod and its volume, but only if every run succeeded and was pushed;
@@ -27,6 +28,20 @@ QDIR="$WORK/queue"
 mkdir -p "$QDIR" 2>/dev/null || QDIR=$(mktemp -d)
 SUMMARY="$QDIR/summary.txt"
 : > "$SUMMARY"
+
+# MAX_MINUTES is a spend guard: a hung or crawling queue stops the pod instead of billing all night.
+if [[ -n "${MAX_MINUTES:-}" ]]; then
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "+ watchdog: stop pod ${RUNPOD_POD_ID:-<RUNPOD_POD_ID>} after $MAX_MINUTES min"
+  elif [[ -n "${RUNPOD_POD_ID:-}" ]] && command -v runpodctl >/dev/null; then
+    ( sleep $(( MAX_MINUTES * 60 )); echo "MAX_MINUTES=$MAX_MINUTES reached: stopping the pod" >> "$QDIR/summary.txt"; sync
+      runpodctl pod stop "$RUNPOD_POD_ID" || runpodctl stop pod "$RUNPOD_POD_ID" ) &
+    WATCHDOG=$!
+    trap 'kill "$WATCHDOG" 2>/dev/null || true' EXIT
+  else
+    echo "MAX_MINUTES ignored: not on a RunPod pod with runpodctl" >&2
+  fi
+fi
 
 failed=0
 pushed_all=1
