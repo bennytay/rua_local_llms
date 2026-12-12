@@ -1,11 +1,13 @@
-# Calibration: a short run of the baseline to measure seconds per SFT step and per GRPO step on
+# Calibration: a short run of the baseline (10 SFT + 3 GRPO steps) to measure seconds per step on
 # the rented box, before paying for the sweep. Same batch sizes as the real runs, so the step
 # times scale directly; scripts/sweep.py cost turns them into a cost per model.
 base: qwen2.5-1.5b.yaml
 run_id: calib_qwen2.5-1.5b
 sft:
-  max_steps: 20
+  max_steps: 10
 grpo:
-  steps: 10
-  save_freq: 10
-  test_freq: 10
+  steps: 3
+  save_freq: 3
+  test_freq: 3
+  early_stop:
+    success: null                     # measure all three steps

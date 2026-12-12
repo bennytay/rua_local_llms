@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # One sweep run on a rented GPU box: setup, data, preflight, SFT, GRPO, merge, push to Hugging Face.
 #
-#   bash scripts/train_h100.sh configs/calib_qwen2.5-1.5b.yaml     # first: ~30 min, measures step times
+#   bash scripts/train_h100.sh configs/calib_qwen2.5-1.5b.yaml     # first: ~15 min, measures step times
 #   bash scripts/train_h100.sh configs/qwen3.5-0.8b.yaml
+#   STAGES=setup,data,preflight,sft,push bash scripts/train_h100.sh configs/X.yaml   # SFT only -> <user>/rua-<run_id>-sft
+#   STAGES=setup,data,grpo,merge,push SFT_FROM=<user>/rua-X-sft bash scripts/train_h100.sh configs/X.yaml   # GRPO top-up later
 #   STAGES=grpo,push bash scripts/train_h100.sh configs/X.yaml     # re-run some stages only
+#   bash scripts/train_queue.sh configs/A.yaml configs/B.yaml      # several runs back to back, then stop the pod
 #   DRY_RUN=1 bash scripts/train_h100.sh configs/X.yaml            # print what would run (works on a laptop)
 #
 # Environment:
@@ -15,11 +18,16 @@
 #   STAGES            comma list from: setup,data,preflight,sft,grpo,merge,push (default: all)
 #   ALLOW_DIRTY=1     run with uncommitted changes (the run then can't be tied to one commit)
 #   NGPUS             GPUs to use (default 1)
-#   FLASH_ATTN_WHEEL  url of a flash-attn wheel matching the pinned torch/CUDA/python; without one the
-#                     runs use PyTorch SDPA with remove-padding off (same results, slower)
+#   FLASH_ATTN_WHEEL  url of a flash-attn wheel matching the installed torch/CUDA/python. Default: a
+#                     prebuilt wheel for torch 2.13 + cu130/cu132 + python 3.12 when that is the stack.
+#                     "none" skips it. Without flash-attn the runs use PyTorch SDPA with
+#                     remove-padding off (same results, slower)
+#   SFT_FROM          start GRPO from this SFT model (Hugging Face repo id or local folder) when the
+#                     box has no SFT checkpoint of its own
+#   RUA_SET           config overrides for this run, e.g. "grpo.speed.fused_kernels=false,grpo.steps=10"
 #   VLLM_VERSION, TRANSFORMERS_VERSION   pins installed with verl (defaults below)
 #   KEEP_CKPT=1       keep the full SFT and GRPO checkpoints after a successful push (by default only
-#                     the SFT model's huggingface/ folder is kept, so the four runs fit on 300 GB)
+#                     the SFT model's huggingface/ folder is kept, so the four runs fit on 60 GB)
 #   MUJOCO_GL         egl by default; the script falls back to "disable" (no validation videos)
 #                     when EGL can't load
 #
@@ -109,7 +117,7 @@ if has setup; then
       fi
     fi
     FREE_GB=$(df -BG --output=avail "$(dirname "$WORK")" 2>/dev/null | tail -1 | tr -dc 0-9 || echo 0)
-    [[ "${FREE_GB:-0}" -ge 250 ]] || echo "WARNING: ${FREE_GB} GB free under $WORK; calibration + four models need ~250 GB with checkpoint cleanup on, ~400 GB with KEEP_CKPT=1" >&2
+    [[ "${FREE_GB:-0}" -ge 60 ]] || echo "WARNING: ${FREE_GB} GB free under $WORK; one run peaks near 45 GB (1.5B) before its checkpoints are cleaned up, more with KEEP_CKPT=1" >&2
   fi
   command -v uv >/dev/null || run bash -c "curl -LsSf https://astral.sh/uv/install.sh | sh"
   export PATH="$HOME/.local/bin:$PATH"
@@ -123,9 +131,21 @@ if has setup; then
     "transformers==$TRANSFORMERS_VERSION" flash-linear-attention "huggingface_hub>=0.30" hydra-core pyyaml wandb \
     "datasets>=4.0,<5" \
     -e "$RL[video,dev]"
-  # flash-attn has no PyPI wheels; use a prebuilt one if given (FLASH_ATTN_WHEEL=url matching the
-  # installed torch/CUDA/python), else train without remove-padding (same results, slower).
-  if [[ -n "${FLASH_ATTN_WHEEL:-}" ]]; then run env VIRTUAL_ENV="$VENV" uv pip install "flash-attn @ $FLASH_ATTN_WHEEL"; fi
+  # flash-attn has no PyPI wheels. Use FLASH_ATTN_WHEEL if given, else the community prebuilt wheel
+  # for the pinned stack (torch 2.13, CUDA 13.0/13.2 build, python 3.12). A wheel that doesn't
+  # install or load is not fatal: the run falls back to SDPA with remove-padding off.
+  if [[ -z "${FLASH_ATTN_WHEEL:-}" && "$DRY_RUN" != 1 ]]; then
+    TAG=$("$VENV/bin/python" -c "import sys, torch; v = torch.__version__.split('+'); print('.'.join(v[0].split('.')[:2]), v[1] if len(v) > 1 else '', f'cp{sys.version_info.major}{sys.version_info.minor}')" 2>/dev/null || true)
+    case "$TAG" in
+      "2.13 cu130 cp312" | "2.13 cu132 cp312")
+        FLASH_ATTN_WHEEL="https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.9.47/flash_attn-2.8.3+$(cut -d' ' -f2 <<<"$TAG")torch2.13-cp312-cp312-linux_x86_64.whl" ;;
+      *) echo "no known flash-attn wheel for torch/CUDA/python '$TAG' (set FLASH_ATTN_WHEEL=url)" >&2 ;;
+    esac
+  fi
+  if [[ -n "${FLASH_ATTN_WHEEL:-}" && "$FLASH_ATTN_WHEEL" != none ]]; then
+    run env VIRTUAL_ENV="$VENV" uv pip install "flash-attn @ $FLASH_ATTN_WHEEL" \
+      || echo "flash-attn wheel did not install: continuing without it" >&2
+  fi
   run bash "$RL/scripts/fetch_assets.sh"
   use_venv
   [[ "$DRY_RUN" == 1 ]] || SWEEP meta "$CONFIG" --out "$META" --set "timing.setup_s=$(( $(now) - t0 ))"
@@ -133,7 +153,8 @@ fi
 
 FLASH_OK=1
 if [[ "$DRY_RUN" != 1 ]]; then
-  "$PY" -c "import flash_attn" 2>/dev/null || FLASH_OK=0
+  # Import the compiled kernels too: a wheel built for another torch or CUDA fails here, not on `import flash_attn`.
+  "$PY" -c "from flash_attn import flash_attn_func, flash_attn_varlen_func; from flash_attn.bert_padding import unpad_input" 2>/dev/null || FLASH_OK=0
   SWEEP meta "$CONFIG" --out "$META" --set "flash_attn_available=$FLASH_OK"
 fi
 FLASH_ARGS=()
@@ -179,6 +200,27 @@ if has preflight; then
   run "$PY" "$REPO/scripts/preflight.py" "$CONFIG" --data "$SFT_DATA" 2>&1 | tee "$OUT/preflight.log"
 fi
 
+# ---- push helper: one model folder -> one private Hugging Face repo ------------------------------
+# push_model <folder> <repo suffix ("" or "-sft")> <run_meta key prefix>; prints nothing and returns 1
+# when there is no token.
+push_model() {
+  local folder=$1 suffix=$2 key=$3 prefix repo url
+  if [[ -z "${HF_TOKEN:-}" ]]; then
+    echo "HF_TOKEN not set: skipping the push. The model is at $folder" >&2
+    return 1
+  fi
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "+ push $folder -> <prefix>${RUN_ID}${suffix} (private) with run_meta.json"
+    return 0
+  fi
+  prefix=${HF_REPO_PREFIX:-$("$PY" -c "from huggingface_hub import whoami; print(whoami()['name'])" 2>/dev/null)/rua-}
+  repo="${prefix}${RUN_ID}${suffix}"
+  SWEEP meta "$CONFIG" --out "$META" --set "${key}hf_repo=\"$repo\""
+  url=$(SWEEP push "$folder" --repo "$repo" --meta "$META") || { echo "push to $repo failed (does HF_TOKEN have write access?). The model is at $folder" >&2; return 1; }
+  SWEEP meta "$CONFIG" --out "$META" --set "${key}hf_commit_url=\"$url\""
+  echo "pushed: $url"
+}
+
 # ---- SFT ---------------------------------------------------------------------------------------
 SFT_DIR="$OUT/sft"
 if has sft; then
@@ -194,7 +236,26 @@ if has sft; then
   fi
 fi
 SFT_HF=$(ls -d "$SFT_DIR"/global_step_*/huggingface 2>/dev/null | sort -V | tail -1 || true)
-[[ -n "$SFT_HF" || "$DRY_RUN" == 1 ]] || ! has grpo || { echo "no SFT model under $SFT_DIR" >&2; exit 1; }
+# The SFT model is pushed on its own (<run_id>-sft) as soon as it exists: it is evaluated before
+# deciding whether the model needs GRPO at all, and a later box can start GRPO from it (SFT_FROM).
+if has sft && has push && [[ -n "$SFT_HF" || "$DRY_RUN" == 1 ]]; then
+  [[ "$DRY_RUN" == 1 ]] || cp "$OUT"/sft.log "$OUT"/preflight.log "$SFT_HF/" 2>/dev/null || true
+  if push_model "${SFT_HF:-$SFT_DIR/global_step_N/huggingface}" "-sft" "sft_" && [[ "$DRY_RUN" != 1 && "${KEEP_CKPT:-0}" != 1 ]]; then
+    find "$SFT_DIR" -mindepth 2 -maxdepth 2 ! -name huggingface -exec rm -rf {} + 2>/dev/null || true
+  fi
+fi
+if [[ -z "$SFT_HF" && -n "${SFT_FROM:-}" ]] && has grpo; then
+  if [[ -d "$SFT_FROM" ]]; then
+    SFT_HF=$SFT_FROM
+  elif [[ "$DRY_RUN" == 1 ]]; then
+    echo "+ download $SFT_FROM -> $OUT/sft_from_hub"
+    SFT_HF="$OUT/sft_from_hub"
+  else
+    SFT_HF=$("$PY" -c "import sys; from huggingface_hub import snapshot_download; print(snapshot_download(sys.argv[1], local_dir=sys.argv[2]))" "$SFT_FROM" "$OUT/sft_from_hub")
+    SWEEP meta "$CONFIG" --out "$META" --set "sft_from=\"$SFT_FROM\""
+  fi
+fi
+[[ -n "$SFT_HF" || "$DRY_RUN" == 1 ]] || ! has grpo || { echo "no SFT model under $SFT_DIR (run the sft stage or set SFT_FROM)" >&2; exit 1; }
 SFT_HF=${SFT_HF:-$SFT_DIR/global_step_N/huggingface}
 
 # ---- GRPO --------------------------------------------------------------------------------------
@@ -209,13 +270,14 @@ if has grpo; then
   run bash "$RL/scripts/train_grpo.sh" "${GRPO_ARGS[@]}" 2>&1 | tee "$OUT/grpo.log"
   if [[ "$DRY_RUN" != 1 ]]; then
     STEP_S=$(SWEEP grpo-step-seconds "$OUT/grpo.log")
-    SWEEP meta "$CONFIG" --out "$META" --set "timing.grpo_s=$(( $(now) - t0 ))" "timing.grpo_step_s=${STEP_S:-null}"
+    SWEEP meta "$CONFIG" --out "$META" --set "timing.grpo_s=$(( $(now) - t0 ))" "timing.grpo_step_s=${STEP_S:-null}" \
+      "timing.grpo_phases_s=$(SWEEP grpo-step-seconds "$OUT/grpo.log" --phases)"
   fi
 fi
 
 # ---- merge the last GRPO actor into a Hugging Face model -----------------------------------------
 FINAL="$OUT/final_hf"
-if has merge; then
+if has merge && { has grpo || [[ -d "$GRPO_DIR" ]]; }; then
   LAST=$(cat "$GRPO_DIR/latest_checkpointed_iteration.txt" 2>/dev/null || echo N)
   run "$VENV/bin/python" -m verl.model_merger merge --backend fsdp \
     --local_dir "$GRPO_DIR/global_step_$LAST/actor" --target_dir "$FINAL"
@@ -223,33 +285,18 @@ if has merge; then
   cp "$OUT"/*.log "$FINAL/" 2>/dev/null || true
 fi
 
-# ---- push to a private Hugging Face repo ----------------------------------------------------------
-if has push; then
-  if [[ -z "${HF_TOKEN:-}" ]]; then
-    echo "HF_TOKEN not set: skipping the push. The model is at $FINAL" >&2
-  else
-    PREFIX=${HF_REPO_PREFIX:-$("$PY" -c "from huggingface_hub import whoami; print(whoami()['name'])" 2>/dev/null)/rua-}
-    REPO_ID="${PREFIX}${RUN_ID}"
-    if [[ "$DRY_RUN" == 1 ]]; then
-      echo "+ push $FINAL -> $REPO_ID (private) with run_meta.json"
-    else
-      SWEEP meta "$CONFIG" --out "$META" --set "hf_repo=\"$REPO_ID\""
-      URL=$(SWEEP push "$FINAL" --repo "$REPO_ID" --meta "$META")
-      SWEEP meta "$CONFIG" --out "$META" --set "hf_commit_url=\"$URL\""
-      echo "pushed: $URL"
-      # The merged model is on Hugging Face now. Drop the optimizer-state checkpoints (~40 GB for
-      # 1.5B) but keep the SFT model, for SFT-only evals.
-      if [[ "${KEEP_CKPT:-0}" != 1 ]]; then
-        rm -rf "$GRPO_DIR"
-        find "$SFT_DIR" -mindepth 2 -maxdepth 2 ! -name huggingface -exec rm -rf {} + 2>/dev/null || true
-        echo "removed GRPO and SFT training checkpoints (KEEP_CKPT=1 keeps them); SFT model kept at $SFT_HF"
-      fi
-    fi
+# ---- push the GRPO model to a private Hugging Face repo -------------------------------------------
+if has push && { [[ -d "$FINAL" ]] || { [[ "$DRY_RUN" == 1 ]] && has merge && has grpo; }; }; then
+  # The merged model is on Hugging Face now. Drop the optimizer-state checkpoints (~40 GB for
+  # 1.5B) but keep the SFT model.
+  if push_model "$FINAL" "" "" && [[ "$DRY_RUN" != 1 && "${KEEP_CKPT:-0}" != 1 ]]; then
+    rm -rf "$GRPO_DIR"
+    echo "removed GRPO training checkpoints (KEEP_CKPT=1 keeps them); SFT model kept at $SFT_HF"
   fi
 fi
 
 if [[ "$DRY_RUN" != 1 && -f "$META" ]]; then
   echo "== run_meta: $META"
-  "$PY" -c "import json;m=json.load(open('$META'));print(json.dumps({k:m.get(k) for k in ('run_id','git','timing','hf_repo')},indent=1))"
-  [[ "$RUN_ID" == calib_* ]] && SWEEP cost --calib "$META"
+  "$PY" -c "import json;m=json.load(open('$META'));print(json.dumps({k:m.get(k) for k in ('run_id','git','timing','flash_attn_available','sft_hf_repo','hf_repo')},indent=1))"
+  if [[ "$RUN_ID" == calib_* ]]; then SWEEP cost --calib "$META" || true; fi
 fi
