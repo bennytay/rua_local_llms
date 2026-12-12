@@ -27,10 +27,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -181,49 +182,71 @@ def claude_episode(env: SO101Env, client, model: str, effort: str, usage: dict) 
 # ---- driver ------------------------------------------------------------------------------------
 
 
+_MODEL_CACHE = None  # one compiled MuJoCo model per process
+
+
+def _episode(job: tuple) -> dict:
+    """Record episode i. Module-level and seeded per episode, so it gives the same row in any process."""
+    i, tasks, teacher, model_name, effort, seed0, max_actions, recovery_frac = job
+    global _MODEL_CACHE
+    if _MODEL_CACHE is None:
+        _MODEL_CACHE = build_model()
+    seed = SFT_SEED_OFFSET + seed0 + i
+    rng = random.Random(seed)
+    task = tasks[i % len(tasks)]
+    env = SO101Env(task=task, seed=seed, max_actions=max_actions, model=_MODEL_CACHE)
+    usage = {"input": 0, "cache_read": 0, "output": 0}
+    t0 = time.time()
+    error = None
+    try:
+        if teacher == "scripted":
+            rec = scripted_episode(env, rng, recovery=task != "reach" and rng.random() < recovery_frac)
+        else:
+            import anthropic
+
+            rec = claude_episode(env, anthropic.Anthropic(), model_name, effort, usage)
+    except Exception as e:  # keep going; the episode is recorded as failed
+        rec, error = Recorder(env), f"{type(e).__name__}: {e}"
+    score, info = env.reward()
+    return {
+        "teacher": teacher if teacher == "scripted" else model_name,
+        "task": task,
+        "seed": seed,
+        "success": bool(env.success()),
+        "score": score,
+        "n_calls": rec.n_calls,
+        "seconds": round(time.time() - t0, 2),
+        "usage": usage,
+        "error": error or getattr(rec, "aborted", None),
+        "messages": rec.messages,
+        "tools": TOOL_SCHEMAS,
+    }
+
+
+def scripted_workers(value: int | None) -> int:
+    """Scripted episodes are pure CPU (MuJoCo), so they run in processes: one core each, capped at 32."""
+    if value:
+        return value
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count() or 1
+    return max(1, min(32, cpus - 2))
+
+
 def record(args) -> list[dict]:
     tasks = args.tasks.split(",") if args.tasks else train_tasks()
-    model_cache = build_model()
-    client = None
-    if args.teacher == "claude":
-        import anthropic
+    jobs = [(i, tasks, args.teacher, args.model, args.effort, args.seed0, args.max_actions, args.recovery_frac) for i in range(args.n)]
+    if args.teacher == "claude":  # waits on the API: threads
+        pool, chunk = ThreadPoolExecutor(args.workers or 8), 1
+    else:  # 3,000 episodes took 290 s in one process on the pod
+        import multiprocessing as mp
 
-        client = anthropic.Anthropic()
-
-    def one(i: int) -> dict:
-        seed = SFT_SEED_OFFSET + args.seed0 + i
-        rng = random.Random(seed)
-        task = tasks[i % len(tasks)]
-        env = SO101Env(task=task, seed=seed, max_actions=args.max_actions, model=model_cache)
-        usage = {"input": 0, "cache_read": 0, "output": 0}
-        t0 = time.time()
-        error = None
-        try:
-            if args.teacher == "scripted":
-                rec = scripted_episode(env, rng, recovery=task != "reach" and rng.random() < args.recovery_frac)
-            else:
-                rec = claude_episode(env, client, args.model, args.effort, usage)
-        except Exception as e:  # keep going; the episode is recorded as failed
-            rec, error = Recorder(env), f"{type(e).__name__}: {e}"
-        score, info = env.reward()
-        return {
-            "teacher": args.teacher if args.teacher == "scripted" else args.model,
-            "task": task,
-            "seed": seed,
-            "success": bool(env.success()),
-            "score": score,
-            "n_calls": rec.n_calls,
-            "seconds": round(time.time() - t0, 2),
-            "usage": usage,
-            "error": error or getattr(rec, "aborted", None),
-            "messages": rec.messages,
-            "tools": TOOL_SCHEMAS,
-        }
-
-    workers = args.workers if args.teacher == "claude" else 1
+        workers = scripted_workers(args.workers)
+        pool, chunk = ProcessPoolExecutor(workers, mp_context=mp.get_context("spawn")), max(1, min(16, args.n // (workers * 4) or 1))
     rows = []
-    with ThreadPoolExecutor(workers) as pool:
-        for k, row in enumerate(pool.map(one, range(args.n)), 1):
+    with pool:
+        for k, row in enumerate(pool.map(_episode, jobs, chunksize=chunk), 1):
             rows.append(row)
             if k % 50 == 0 or k == args.n:
                 ok = sum(r["success"] for r in rows)
@@ -281,7 +304,7 @@ def main() -> None:
     p.add_argument("--seed0", type=int, default=0, help="offset within the SFT seed range (use a new one per batch)")
     p.add_argument("--max-actions", type=int, default=20)
     p.add_argument("--recovery-frac", type=float, default=0.25, help="scripted: share of grasp episodes with a deliberate miss")
-    p.add_argument("--workers", type=int, default=8, help="claude: episodes in flight")
+    p.add_argument("--workers", type=int, default=None, help="episodes in flight (default: claude 8 threads, scripted one process per core up to 32)")
     p.add_argument("--val-frac", type=float, default=0.05)
     p.add_argument("--merge", nargs="+", type=Path, help="merge earlier --out folders instead of recording")
     p.add_argument("--out", type=Path, required=True)
