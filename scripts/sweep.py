@@ -197,6 +197,9 @@ def versions() -> dict:
             out[pkg] = None
     gpu = _run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"])
     out["gpu"] = gpu or None
+    # which SO-101 model the sim used (MuJoCo Menagerie robotstudio_so101, pinned in fetch_assets.sh)
+    pin = REPO / "code/rl_training_so101/assets/robotstudio_so101/MENAGERIE_COMMIT"
+    out["so101_menagerie_commit"] = pin.read_text().strip() if pin.exists() else None
     return out
 
 
