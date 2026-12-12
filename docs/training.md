@@ -121,6 +121,11 @@ until one run has been measured. Filter for CUDA 13.0 or newer.
    **60 GB** volume at `/workspace` (one run peaks near 45 GB before its checkpoints are cleaned
    up), expose SSH. Other clouds work the same way: Ubuntu, a CUDA 13 driver, 60 GB disk (set
    `WORK=` to a path on it).
+   The `/workspace` volume on secure-cloud pods is a network mount, and importing Python packages
+   from it is very slow (over a minute per process), so the script puts the venv and the model
+   cache on the container disk (`LOCAL=/opt/rua`) and keeps only data, checkpoints and logs on
+   `/workspace`. Give the container disk at least 40 GB. For a one-shot run you can skip the
+   volume entirely with `WORK=/root/rua` and a 120 GB container disk.
 3. **Calibration run** (about 15 minutes: ~5 min setup, ~4 min data, ~5 min training):
 
    ```bash

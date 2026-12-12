@@ -14,7 +14,8 @@
 #   HF_REPO_PREFIX    where models go, default "<your HF user>/rua-" -> <user>/rua-<run_id> (private)
 #   WANDB_API_KEY     optional; without it logs go to the console and log files only
 #   ANTHROPIC_API_KEY optional; only if base.yaml asks for Claude teacher episodes
-#   WORK              big disk for venv, data, checkpoints (default /workspace/rua, RunPod's volume)
+#   WORK              big disk for data, checkpoints, logs (default /workspace/rua, RunPod's volume)
+#   LOCAL             local disk for the venv and HF cache when WORK is a network volume (default /opt/rua)
 #   STAGES            comma list from: setup,data,preflight,sft,grpo,merge,push (default: all)
 #   ALLOW_DIRTY=1     run with uncommitted changes (the run then can't be tied to one commit)
 #   NGPUS             GPUs to use (default 1)
@@ -43,7 +44,16 @@ WORK=${WORK:-/workspace/rua}
 STAGES=${STAGES:-setup,data,preflight,sft,grpo,merge,push}
 NGPUS=${NGPUS:-1}
 DRY_RUN=${DRY_RUN:-0}
-VENV=${VENV:-$WORK/venv}
+# Code must not be imported from a network volume. On RunPod secure cloud /workspace is a FUSE
+# network mount: `import torch, vllm, verl` from a venv there took over 70 s per process (12 Dec
+# calibration), and SFT, vLLM, Ray and every sim worker each pay it, which turned GRPO startup
+# into 14+ minutes. So when $WORK is on a network filesystem the venv and the HF cache default to
+# the container's local disk ($LOCAL); data, checkpoints and logs stay under $WORK.
+fs_type() { local d="$1"; while [[ ! -e "$d" && "$d" != / ]]; do d=$(dirname "$d"); done; df --output=fstype "$d" 2>/dev/null | tail -1; }
+is_network_fs() { [[ "$(fs_type "$1")" =~ ^(fuse|nfs|ceph|cifs|smb|9p|lustre|glusterfs|mfs|beegfs) ]]; }
+LOCAL=${LOCAL:-/opt/rua}
+if is_network_fs "$WORK"; then FAST=$LOCAL; else FAST=$WORK; fi
+VENV=${VENV:-$FAST/venv}
 VERL_VERSION=${VERL_VERSION:-0.9.0}
 # verl 0.9.0 only asks for vLLM >= 0.18, so an unpinned install takes the newest vLLM, which verl
 # was never run with. 0.27.1 is the last vLLM before verl 0.9.0's release and needs torch 2.13
@@ -80,11 +90,13 @@ RL_DATA="$WORK/data/rl/$(SWEEP show "$CONFIG" --get grpo.n_train)"
 mkdir -p "$OUT" "$WORK/data" 2>/dev/null || true
 export PYTHONPATH="$REPO:$RL/src:${PYTHONPATH:-}"   # rua (eval thread's package) + so101_rl
 export MUJOCO_GL=${MUJOCO_GL:-egl}
-export HF_HOME=${HF_HOME:-$WORK/hf}
+export HF_HOME=${HF_HOME:-$FAST/hf}
 if [[ -z "${WANDB_API_KEY:-}" ]]; then LOGGER="['console']"; else LOGGER="['console','wandb']"; fi
 export LOGGER
 
 echo "== $RUN_ID  ($(SWEEP show "$CONFIG" --get model))  stages: $STAGES  work: $WORK"
+if [[ "$FAST" != "$WORK" ]]; then echo "   $WORK is a network filesystem ($(fs_type "$WORK")): venv and HF cache go to $FAST (local disk)"; fi
+if is_network_fs "$VENV"; then echo "WARNING: venv $VENV is on a network filesystem; every process start will be slow (minutes of GRPO startup)" >&2; fi
 
 # ---- tie the run to a commit -------------------------------------------------------------------
 if [[ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" && "${ALLOW_DIRTY:-0}" != 1 ]]; then
@@ -122,7 +134,7 @@ if has setup; then
   command -v uv >/dev/null || run bash -c "curl -LsSf https://astral.sh/uv/install.sh | sh"
   export PATH="$HOME/.local/bin:$PATH"
   [[ -x "$VENV/bin/python" ]] || run uv venv --python 3.12 "$VENV"
-  export UV_LINK_MODE=copy
+  export UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1   # .pyc written once at install, not by every first import
   # datasets is pinned because so101-rl needs pyarrow<21, and without a floor uv backtracks to
   # datasets 1.1.1, which can't load parquet offline (verl's RL dataset then fails at GRPO start).
   # verl 0.9 is the first release whose vLLM (>= 0.18) serves Qwen3.5; one stack for every model.
