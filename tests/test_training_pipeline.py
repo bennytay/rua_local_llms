@@ -115,6 +115,24 @@ def test_grpo_can_start_from_a_pushed_sft_model(tmp_path):
     assert "<prefix>qwen3.5-0.8b (private)" in out and "-sft (private)" not in out
 
 
+def test_venv_and_model_cache_leave_a_network_volume(tmp_path):
+    """Imports from RunPod's network volume took over a minute per process; code goes to local disk."""
+    import os
+
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "df").write_text("#!/bin/sh\necho Type\necho fuse\n")
+    (fake / "df").chmod(0o755)
+    path = f"{fake}:{Path(sys.executable).parent}:{os.environ['PATH']}"
+    code, out = _dry_run("train_h100.sh", "configs/calib_qwen2.5-1.5b.yaml", WORK=str(tmp_path / "w"), LOCAL=str(tmp_path / "local"), PATH=path)
+    assert code == 0, out
+    assert f"uv venv --python 3.12 {tmp_path}/local/venv" in out
+    assert "network filesystem (fuse)" in out
+    assert f"{tmp_path}/w/runs/calib_qwen2.5-1.5b" in out  # checkpoints stay on the volume
+    code, out = _dry_run("train_h100.sh", "configs/calib_qwen2.5-1.5b.yaml", WORK=str(tmp_path / "w2"))
+    assert code == 0 and f"uv venv --python 3.12 {tmp_path}/w2/venv" in out, out
+
+
 def test_queue_sets_up_once_and_stops_the_pod(tmp_path):
     rc, out = _dry_run(
         "train_queue.sh", "configs/lfm2.5-1.2b.yaml", "configs/functiongemma-270m.yaml",
