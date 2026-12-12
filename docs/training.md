@@ -135,6 +135,14 @@ until one run has been measured. Filter for CUDA 13.0 or newer.
    - **GPU size.** SFT of a model up to 1.5B used about a fifth of an A100 (3.3 s/step, 47 GB at
      micro-batch 4). A 48 GB card at a third of the price should do it with
      `RUA_SET=sft.micro_batch_size=2`; that is untested.
+   - **Slow hosts.** After setup the script times `import torch, verl` and prints a warning above
+     45 s (`HOST_MAX_IMPORT_S`). Every training process starts with those imports, so on a loaded
+     host GRPO took 16 minutes to reach its first rollout. `STRICT_HOST=1` stops the run there;
+     terminate that pod and rent another. `timing.grpo_overhead_s` in `run_meta.json` is the GRPO
+     stage time outside its steps (start-up, first validation, shutdown).
+   - **Checkpoints.** SFT saves only the Hugging Face copy and GRPO saves weights without the
+     optimizer state (`grpo.speed.save_optimizer: true` brings it back for runs you plan to resume).
+     With the optimizer a 1.5B GRPO save took 113 s.
 3. **Calibration run** (about 15 minutes: ~5 min setup, ~4 min data, ~5 min training):
 
    ```bash

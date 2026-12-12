@@ -25,6 +25,8 @@
 #                     remove-padding off (same results, slower)
 #   SFT_FROM          start GRPO from this SFT model (Hugging Face repo id or local folder) when the
 #                     box has no SFT checkpoint of its own
+#   HOST_MAX_IMPORT_S warn when importing torch + verl takes longer than this many seconds (default 45);
+#                     STRICT_HOST=1 stops the run there instead (swap the pod)
 #   RUA_SET           config overrides for this run, e.g. "grpo.speed.fused_kernels=false,grpo.steps=10"
 #   VLLM_VERSION, TRANSFORMERS_VERSION   pins installed with verl (defaults below)
 #   KEEP_CKPT=1       keep the full SFT and GRPO checkpoints after a successful push (by default only
@@ -169,6 +171,22 @@ if [[ "$DRY_RUN" != 1 ]]; then
   "$PY" -c "from flash_attn import flash_attn_func, flash_attn_varlen_func; from flash_attn.bert_padding import unpad_input" 2>/dev/null || FLASH_OK=0
   SWEEP meta "$CONFIG" --out "$META" --set "flash_attn_available=$FLASH_OK"
 fi
+# How slow is this host? Every training process (SFT, Ray actors, vLLM, 32 sim workers) starts with
+# these imports, so a loaded or slow-disk host turns into minutes of billed start-up per stage
+# (A100 calibration, 12 Dec: load average ~100, 16 min before the first GRPO rollout). Measured
+# here, in the first minutes, so the pod can be swapped before the expensive stages.
+if [[ "$DRY_RUN" != 1 ]]; then
+  t_imp=$(date +%s.%N)
+  "$PY" -c "import torch, transformers, verl" 2>/dev/null || true
+  IMPORT_S=$(awk -v a="$t_imp" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
+  LOAD_1M=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo null)
+  SWEEP meta "$CONFIG" --out "$META" --set "host.import_s=$IMPORT_S" "host.load_1m=$LOAD_1M"
+  echo "host check: importing torch + verl took ${IMPORT_S}s, load average $LOAD_1M"
+  if awk -v v="$IMPORT_S" -v max="${HOST_MAX_IMPORT_S:-45}" 'BEGIN { exit !(v > max) }'; then
+    echo "WARNING: slow host (imports took ${IMPORT_S}s > ${HOST_MAX_IMPORT_S:-45}s): every stage will start slowly; a new pod is likely cheaper" >&2
+    [[ "${STRICT_HOST:-0}" != 1 ]] || { echo "STRICT_HOST=1: stopping here" >&2; exit 3; }
+  fi
+fi
 FLASH_ARGS=()
 if [[ "$FLASH_OK" == 0 ]]; then
   echo "flash-attn not installed: SDPA attention, remove-padding off (slower, same results; recorded in run_meta.json)"
@@ -279,11 +297,19 @@ if has grpo; then
   mapfile -t GRPO_ARGS < <(SWEEP grpo-args "$CONFIG" "${FLASH_ARGS[@]}")
   # verl 0.9's trainer unpads every batch with flash_attn.bert_padding, even with remove-padding off.
   [[ "$FLASH_OK" == 1 ]] || run "$PY" "$REPO/scripts/patch_verl.py"
-  run bash "$RL/scripts/train_grpo.sh" "${GRPO_ARGS[@]}" 2>&1 | tee "$OUT/grpo.log"
+  GRPO_RC=0
+  run bash "$RL/scripts/train_grpo.sh" "${GRPO_ARGS[@]}" 2>&1 | tee "$OUT/grpo.log" || GRPO_RC=$?
+  if [[ "$GRPO_RC" != 0 ]]; then
+    # Ray can fail while shutting down after the last step. The model is then complete: carry on
+    # to timings, merge and push instead of losing the run. Anything else stops here.
+    SWEEP grpo-finished "$OUT/grpo.log" "$GRPO_DIR" || { echo "GRPO failed (exit $GRPO_RC), see $OUT/grpo.log" >&2; exit "$GRPO_RC"; }
+    echo "WARNING: GRPO exited $GRPO_RC after its last step was saved; continuing" >&2
+  fi
   if [[ "$DRY_RUN" != 1 ]]; then
     STEP_S=$(SWEEP grpo-step-seconds "$OUT/grpo.log")
     SWEEP meta "$CONFIG" --out "$META" --set "timing.grpo_s=$(( $(now) - t0 ))" "timing.grpo_step_s=${STEP_S:-null}" \
-      "timing.grpo_phases_s=$(SWEEP grpo-step-seconds "$OUT/grpo.log" --phases)"
+      "timing.grpo_phases_s=$(SWEEP grpo-step-seconds "$OUT/grpo.log" --phases)" \
+      "timing.grpo_overhead_s=$(SWEEP grpo-step-seconds "$OUT/grpo.log" --overhead "$(( $(now) - t0 ))")"
   fi
 fi
 
