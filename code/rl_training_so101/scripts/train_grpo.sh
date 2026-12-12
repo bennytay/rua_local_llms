@@ -20,6 +20,7 @@ MODEL_PATH=${MODEL_PATH:-Qwen/Qwen2.5-1.5B-Instruct}
 DATA_DIR=${DATA_DIR:-$REPO_DIR/data/so101}
 NGPUS=${NGPUS:-1}
 NNODES=${NNODES:-1}
+PYTHON=${PYTHON:-python}                       # the training venv's python (scripts/train_h100.sh sets it)
 
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-64}       # episodes (prompts) per step
 ROLLOUT_N=${ROLLOUT_N:-8}                      # GRPO group size: rollouts per episode
@@ -44,7 +45,7 @@ TEST_FREQ=${TEST_FREQ:-10}
 # ---- end user-adjustable ----
 
 if [[ ! -f "$DATA_DIR/train.parquet" ]]; then
-  python scripts/make_dataset.py --out "$DATA_DIR"
+  "$PYTHON" scripts/make_dataset.py --out "$DATA_DIR"
 fi
 
 # MuJoCo runs headless inside Ray workers.
@@ -133,7 +134,7 @@ TRAINER=(
 )
 
 # so101_rl.train = verl.trainer.main_ppo + per-task training success metrics.
-python -m so101_rl.train \
+"$PYTHON" -m so101_rl.train \
     "${DATA[@]}" \
     "${MODEL[@]}" \
     "${ACTOR[@]}" \
