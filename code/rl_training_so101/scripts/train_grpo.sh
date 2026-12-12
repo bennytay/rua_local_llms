@@ -33,6 +33,9 @@ ACTOR_LR=${ACTOR_LR:-1e-6}
 KL_LOSS_COEF=${KL_LOSS_COEF:-0.001}
 ROLLOUT_TP=${ROLLOUT_TP:-1}
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
+# Tokens per GPU micro-batch for log-prob and update passes. The full-vocab (152k) logits and their
+# entropy dominate memory: 16384 ran out of memory on an 80 GB H100 without remove-padding.
+MAX_TOKEN_LEN_PER_GPU=${MAX_TOKEN_LEN_PER_GPU:-8192}
 
 PROJECT_NAME=${PROJECT_NAME:-so101_llm_rl}
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-grpo_$(basename "$MODEL_PATH")}
@@ -80,11 +83,12 @@ ACTOR=(
     actor_rollout_ref.actor.optim.lr=$ACTOR_LR
     actor_rollout_ref.actor.ppo_mini_batch_size=$PPO_MINI_BATCH_SIZE
     actor_rollout_ref.actor.use_dynamic_bsz=True
-    actor_rollout_ref.actor.ppo_max_token_len_per_gpu=16384
+    actor_rollout_ref.actor.ppo_max_token_len_per_gpu=$MAX_TOKEN_LEN_PER_GPU
     actor_rollout_ref.actor.use_kl_loss=True
     actor_rollout_ref.actor.kl_loss_coef=$KL_LOSS_COEF
     actor_rollout_ref.actor.kl_loss_type=low_var_kl
     actor_rollout_ref.actor.entropy_coeff=0
+    actor_rollout_ref.actor.entropy_from_logits_with_chunking=True   # entropy is logged even at coeff 0
     actor_rollout_ref.actor.fsdp_config.param_offload=False
     actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
 )
@@ -95,7 +99,7 @@ ROLLOUT=(
     actor_rollout_ref.rollout.tensor_model_parallel_size=$ROLLOUT_TP
     actor_rollout_ref.rollout.gpu_memory_utilization=$ROLLOUT_GPU_MEM_UTIL
     actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True
-    actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=16384
+    actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=$MAX_TOKEN_LEN_PER_GPU
     actor_rollout_ref.rollout.temperature=1.0
     actor_rollout_ref.rollout.val_kwargs.temperature=0
     actor_rollout_ref.rollout.val_kwargs.do_sample=False
@@ -113,7 +117,8 @@ ROLLOUT=(
 REF=(
     actor_rollout_ref.ref.fsdp_config.param_offload=True
     actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True
-    actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=16384
+    actor_rollout_ref.ref.entropy_from_logits_with_chunking=True
+    actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$MAX_TOKEN_LEN_PER_GPU
 )
 
 TRAINER=(
