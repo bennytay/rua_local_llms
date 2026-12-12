@@ -115,10 +115,13 @@ if has setup; then
   export PATH="$HOME/.local/bin:$PATH"
   [[ -x "$VENV/bin/python" ]] || run uv venv --python 3.12 "$VENV"
   export UV_LINK_MODE=copy
+  # datasets is pinned because so101-rl needs pyarrow<21, and without a floor uv backtracks to
+  # datasets 1.1.1, which can't load parquet offline (verl's RL dataset then fails at GRPO start).
   # verl 0.9 is the first release whose vLLM (>= 0.18) serves Qwen3.5; one stack for every model.
   # flash-linear-attention: Triton kernels for Qwen3.5's Gated DeltaNet layers (else a slow torch loop).
   run env VIRTUAL_ENV="$VENV" uv pip install "verl[vllm]==$VERL_VERSION" "vllm==$VLLM_VERSION" \
     "transformers==$TRANSFORMERS_VERSION" flash-linear-attention "huggingface_hub>=0.30" hydra-core pyyaml wandb \
+    "datasets>=4.0,<5" \
     -e "$RL[video,dev]"
   # flash-attn has no PyPI wheels; use a prebuilt one if given (FLASH_ATTN_WHEEL=url matching the
   # installed torch/CUDA/python), else train without remove-padding (same results, slower).
@@ -201,6 +204,8 @@ if has grpo; then
   eval "$(SWEEP grpo-env "$CONFIG" --model "$SFT_HF" --data "$RL_DATA" --out "$GRPO_DIR")"
   export NGPUS LOGGER PROJECT_NAME=rua_sweep
   mapfile -t GRPO_ARGS < <(SWEEP grpo-args "$CONFIG" "${FLASH_ARGS[@]}")
+  # verl 0.9's trainer unpads every batch with flash_attn.bert_padding, even with remove-padding off.
+  [[ "$FLASH_OK" == 1 ]] || run "$PY" "$REPO/scripts/patch_verl.py"
   run bash "$RL/scripts/train_grpo.sh" "${GRPO_ARGS[@]}" 2>&1 | tee "$OUT/grpo.log"
   if [[ "$DRY_RUN" != 1 ]]; then
     STEP_S=$(SWEEP grpo-step-seconds "$OUT/grpo.log")

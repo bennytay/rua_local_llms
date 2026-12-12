@@ -142,6 +142,13 @@ gradients and Adam, plus vLLM's share).
 otherwise. Without it the script asks for PyTorch SDPA and turns remove-padding off (same results,
 slower; `flash_attn_available` in `run_meta.json`). To use it, pass a prebuilt wheel built for
 torch 2.13, CUDA 13 and Python 3.12: `FLASH_ATTN_WHEEL=<url> bash scripts/train_h100.sh ...`.
+verl 0.9's trainer still imports flash-attn's padding helpers on every GRPO step, so without the
+wheel the GRPO stage first runs `scripts/patch_verl.py`, which points verl at its own pure-PyTorch
+copy of those helpers.
+
+**GPU memory.** Log-prob and update passes use 8192 tokens per micro-batch
+(`MAX_TOKEN_LEN_PER_GPU`) with chunked entropy; 16384 ran out of memory on an 80 GB H100 (full
+152k-vocab logits, no remove-padding).
 
 **MuJoCo rendering.** MuJoCo loads EGL on import. Setup installs `libegl1 libgl1` if they are
 missing; if EGL still can't load, the script sets `MUJOCO_GL=disable` and only the validation videos
