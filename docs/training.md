@@ -126,6 +126,15 @@ until one run has been measured. Filter for CUDA 13.0 or newer.
    cache on the container disk (`LOCAL=/opt/rua`) and keeps only data, checkpoints and logs on
    `/workspace`. Give the container disk at least 40 GB. For a one-shot run you can skip the
    volume entirely with `WORK=/root/rua` and a 120 GB container disk.
+   Three things keep a pod from billing while it does nothing:
+   - **Secrets.** Add two RunPod secrets before renting: a GitHub fine-grained token with
+     read-only Contents access to this repo (the pod clones the code itself, in seconds), and a
+     Hugging Face token with **write** scope (models are pushed, so the pod can terminate itself).
+   - **One pod, every model.** `bash scripts/train_queue.sh configs/<a>.yaml configs/<b>.yaml ...`
+     pays the install and the data once. Add `AUTO_STOP=terminate MAX_MINUTES=<cap>`.
+   - **GPU size.** SFT of a model up to 1.5B used about a fifth of an A100 (3.3 s/step, 47 GB at
+     micro-batch 4). A 48 GB card at a third of the price should do it with
+     `RUA_SET=sft.micro_batch_size=2`; that is untested.
 3. **Calibration run** (about 15 minutes: ~5 min setup, ~4 min data, ~5 min training):
 
    ```bash
