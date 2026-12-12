@@ -42,10 +42,98 @@ def test_runs_differ_only_in_model_fields():
         assert {k: cfg[k] for k in base} == base, run
 
 
+def test_grpo_is_a_short_top_up_without_reference_or_old_log_prob_passes():
+    cfg = sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")
+    g = cfg["grpo"]
+    assert (g["steps"], g["batch_size"], g["group_size"], g["mini_batch_size"]) == (30, 32, 8, 16)
+    args = sweep.grpo_args(cfg)
+    for want in (
+        "actor_rollout_ref.actor.use_kl_loss=False",  # no KL term -> verl builds no reference model
+        "algorithm.rollout_correction.bypass_mode=True",
+        "actor_rollout_ref.rollout.calculate_log_probs=True",
+        "actor_rollout_ref.model.use_fused_kernels=True",
+        "actor_rollout_ref.model.enable_gradient_checkpointing=False",
+    ):
+        assert want in args, want
+    env = sweep.grpo_env(cfg, "M", "/d", "/o")
+    assert env["MAX_TOKEN_LEN_PER_GPU"] == "16384" and env["KL_LOSS_COEF"] == "0"
+    assert env["SO101_EARLY_STOP_SUCCESS"] == "0.93" and env["SO101_EARLY_STOP_PATIENCE"] == "2"
+    assert "model.enable_gradient_checkpointing=False" in sweep.sft_args(cfg, "d", "o")
+
+
+def test_kl_term_brings_the_reference_model_back():
+    cfg = sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")
+    cfg["grpo"]["kl_coef"] = 0.001
+    assert "actor_rollout_ref.actor.use_kl_loss=True" in sweep.grpo_args(cfg)
+
+
+def test_sim_workers_follow_the_cpu_count(monkeypatch):
+    for cpus, want in ((4, 8), (28, 24), (128, 32)):
+        monkeypatch.setattr(sweep.os, "cpu_count", lambda cpus=cpus: cpus)
+        assert sweep.sim_workers("auto") == want
+    assert sweep.sim_workers(12) == 12
+
+
+def test_rua_set_overrides_known_keys_only(monkeypatch):
+    monkeypatch.setenv("RUA_SET", "grpo.speed.fused_kernels=false, grpo.steps=10")
+    cfg = sweep.load_run(REPO / "configs/qwen2.5-1.5b.yaml")
+    assert cfg["grpo"]["speed"]["fused_kernels"] is False and cfg["grpo"]["steps"] == 10
+    assert "actor_rollout_ref.model.use_fused_kernels=False" in sweep.grpo_args(cfg)
+    monkeypatch.setenv("RUA_SET", "grpo.speed.fused_kernel=false")
+    with pytest.raises(SystemExit):
+        sweep.load_run(REPO / "configs/qwen2.5-1.5b.yaml")
+
+
+def test_micro_batch_must_hold_one_episode():
+    cfg = sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")
+    cfg["grpo"]["speed"]["max_token_len"] = 4096
+    assert any("max_token_len" in e for e in sweep.check(cfg))
+
+
+def _dry_run(script, *configs, **env):
+    import os
+
+    full = {**os.environ, "DRY_RUN": "1", "ALLOW_DIRTY": "1", "WORK": env.pop("WORK"), "PATH": f"{Path(sys.executable).parent}:{os.environ['PATH']}", **env}
+    full.pop("RUA_SET", None)
+    r = subprocess.run(["bash", str(REPO / "scripts" / script), *configs], capture_output=True, text=True, env=full)
+    return r.returncode, r.stdout + r.stderr
+
+
+def test_sft_only_run_pushes_the_sft_model(tmp_path):
+    rc, out = _dry_run("train_h100.sh", "configs/qwen3.5-0.8b.yaml", WORK=str(tmp_path), STAGES="sft,push", HF_TOKEN="x")
+    assert rc == 0, out
+    assert "verl.trainer.sft_trainer" in out and "<prefix>qwen3.5-0.8b-sft (private)" in out
+    assert "train_grpo.sh" not in out and "model_merger" not in out
+
+
+def test_grpo_can_start_from_a_pushed_sft_model(tmp_path):
+    rc, out = _dry_run(
+        "train_h100.sh", "configs/qwen3.5-0.8b.yaml", WORK=str(tmp_path), STAGES="grpo,merge,push", HF_TOKEN="x", SFT_FROM="me/rua-qwen3.5-0.8b-sft"
+    )
+    assert rc == 0, out
+    assert "download me/rua-qwen3.5-0.8b-sft" in out and "train_grpo.sh" in out
+    assert "<prefix>qwen3.5-0.8b (private)" in out and "-sft (private)" not in out
+
+
+def test_queue_sets_up_once_and_stops_the_pod(tmp_path):
+    rc, out = _dry_run(
+        "train_queue.sh", "configs/lfm2.5-1.2b.yaml", "configs/functiongemma-270m.yaml",
+        WORK=str(tmp_path), STAGES="setup,sft,push", HF_TOKEN="x", RUNPOD_POD_ID="pod123", AUTO_STOP="terminate",
+    )  # fmt: skip
+    assert rc == 0, out
+    logs = {n: (tmp_path / "queue" / f"{n}.log").read_text() for n in ("lfm2.5-1.2b", "functiongemma-270m")}
+    assert "uv pip install" in logs["lfm2.5-1.2b"] and "uv pip install" not in logs["functiongemma-270m"]
+    # a dry run pushes nothing, so "terminate" must fall back to "stop": never delete unpushed results
+    assert "+ stop pod pod123" in out and "terminate pod" not in out
+    assert (tmp_path / "queue" / "summary.txt").read_text().count("ok ") == 2
+
+
 def test_calibration_is_short():
     cfg = sweep.load(REPO / "configs/calib_qwen2.5-1.5b.yaml")
-    assert cfg["grpo"]["steps"] == 10 and cfg["sft"]["max_steps"] == 20
+    assert cfg["grpo"]["steps"] == 3 and cfg["sft"]["max_steps"] == 10
     assert cfg["grpo"]["batch_size"] == sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")["grpo"]["batch_size"]
+    # every calibration step is measured: no early stop
+    assert sweep.early_stop_env(cfg["grpo"]) == {}
 
 
 def test_thinking_off_reaches_both_stages():
@@ -58,7 +146,8 @@ def test_train_grpo_overrides_are_read_from_the_script():
     cfg = sweep.load(REPO / "configs/qwen2.5-1.5b.yaml")
     ov = sweep._train_grpo_overrides(sweep.grpo_env(cfg, "M", "/d", "/o"))
     assert "actor_rollout_ref.model.path=M" in ov
-    assert "data.train_batch_size=64" in ov
+    assert "data.train_batch_size=32" in ov
+    assert "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=16384" in ov
     assert any(o.startswith("actor_rollout_ref.rollout.multi_turn.format=") for o in ov)
 
 
@@ -104,6 +193,15 @@ def test_grpo_step_seconds(tmp_path):
     log = tmp_path / "g.log"
     log.write_text("step:1 - timing_s/step:100.0 - x\nstep:2 - timing_s/step:80.5\nstep:3 - timing_s/step:90\n")
     assert sweep.grpo_step_seconds(log) == 90.0
+
+
+def test_grpo_phase_seconds(tmp_path):
+    log = tmp_path / "g.log"
+    log.write_text(
+        "step:1 - timing_s/gen:30.9 - timing_s/old_log_prob:65.1 - timing_s/update_actor:170.0 - timing_s/step:342.1\n"
+        "step:2 - timing_s/gen:24.5 - timing_s/update_actor:137.6 - timing_s/step:265.9\n"
+    )
+    assert sweep.grpo_phase_seconds(log) == {"gen": 30.9, "old_log_prob": 65.1, "update_actor": 170.0, "step": 342.1}
 
 
 # ---- tool-call formats -------------------------------------------------------------------------

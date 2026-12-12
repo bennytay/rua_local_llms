@@ -13,3 +13,7 @@ chat_template_kwargs: {enable_thinking: false}
 
 Run one with `bash scripts/train_h100.sh configs/<run>.yaml`; see `docs/training.md`.
 `python scripts/sweep.py show configs/<run>.yaml` prints the resolved config.
+
+`RUA_SET="dotted.key=value,..."` overrides resolved values for one run (known keys only), e.g.
+`RUA_SET="grpo.speed.fused_kernels=false"`. The speed settings under `grpo.speed` are explained in
+`docs/training.md`.

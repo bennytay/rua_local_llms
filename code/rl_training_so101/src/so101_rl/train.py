@@ -35,6 +35,7 @@ except ImportError:  # verl 0.8
 TaskRunner = getattr(TaskRunner, "__ray_actor_class__", TaskRunner)
 from verl.utils.device import auto_set_device
 
+from .early_stop import EarlyStop, val_success_by_task
 from .sim.env import TASKS
 
 logger = logging.getLogger(__name__)
@@ -143,11 +144,46 @@ def _install_video_hook() -> None:
     RayPPOTrainer._validate = _validate
 
 
+def _install_early_stop_hook() -> None:
+    """End GRPO once validation holds above SO101_EARLY_STOP_SUCCESS for SO101_EARLY_STOP_PATIENCE runs.
+
+    GRPO is a top-up after SFT: a model already above the bar gains nothing from more steps. When
+    the bar is met, the trainer's step budget is cut to the current step, so the loop runs one
+    more step, saves its checkpoint and does the final validation the usual way.
+    """
+    threshold = os.environ.get("SO101_EARLY_STOP_SUCCESS")
+    if not threshold:
+        return
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+
+    original = RayPPOTrainer._validate
+    if getattr(original, "_so101_early_stop", False):
+        return
+    stopper = EarlyStop(float(threshold), int(os.environ.get("SO101_EARLY_STOP_PATIENCE", "2")))
+
+    def _validate(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        try:
+            if stopper.update(result) and self.global_steps < self.total_training_steps:
+                print(
+                    f"early stop: validation success {val_success_by_task(result)} >= {stopper.threshold} "
+                    f"for {stopper.streak} validations at step {self.global_steps}; ending after the next step"
+                )
+                self.total_training_steps = self.global_steps
+        except Exception:  # monitoring must never kill a training run
+            logger.exception("early-stop check failed")
+        return result
+
+    _validate._so101_early_stop = True
+    RayPPOTrainer._validate = _validate
+
+
 class SO101TaskRunner(TaskRunner):
     def run(self, config):
         # The trainer lives in this Ray actor's process, so patch here rather than in the driver.
         _install_metrics_hook()
         _install_video_hook()
+        _install_early_stop_hook()
         return super().run(config)
 
 

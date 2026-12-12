@@ -34,7 +34,9 @@ KL_LOSS_COEF=${KL_LOSS_COEF:-0.001}
 ROLLOUT_TP=${ROLLOUT_TP:-1}
 ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.5}
 # Tokens per GPU micro-batch for log-prob and update passes. The full-vocab (152k) logits and their
-# entropy dominate memory: 16384 ran out of memory on an 80 GB H100 without remove-padding.
+# entropy dominate memory: 16384 ran out of memory on an 80 GB H100 without remove-padding. With
+# fused kernels (model.use_fused_kernels=True, what scripts/sweep.py passes) those logits are never
+# built and 16384 is the sweep's setting.
 MAX_TOKEN_LEN_PER_GPU=${MAX_TOKEN_LEN_PER_GPU:-8192}
 
 PROJECT_NAME=${PROJECT_NAME:-so101_llm_rl}
