@@ -115,6 +115,24 @@ def test_grpo_can_start_from_a_pushed_sft_model(tmp_path):
     assert "<prefix>qwen3.5-0.8b (private)" in out and "-sft (private)" not in out
 
 
+def test_venv_and_model_cache_leave_a_network_volume(tmp_path):
+    """Imports from RunPod's network volume took over a minute per process; code goes to local disk."""
+    import os
+
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "df").write_text("#!/bin/sh\necho Type\necho fuse\n")
+    (fake / "df").chmod(0o755)
+    path = f"{fake}:{Path(sys.executable).parent}:{os.environ['PATH']}"
+    code, out = _dry_run("train_h100.sh", "configs/calib_qwen2.5-1.5b.yaml", WORK=str(tmp_path / "w"), LOCAL=str(tmp_path / "local"), PATH=path)
+    assert code == 0, out
+    assert f"uv venv --python 3.12 {tmp_path}/local/venv" in out
+    assert "network filesystem (fuse)" in out
+    assert f"{tmp_path}/w/runs/calib_qwen2.5-1.5b" in out  # checkpoints stay on the volume
+    code, out = _dry_run("train_h100.sh", "configs/calib_qwen2.5-1.5b.yaml", WORK=str(tmp_path / "w2"))
+    assert code == 0 and f"uv venv --python 3.12 {tmp_path}/w2/venv" in out, out
+
+
 def test_queue_sets_up_once_and_stops_the_pod(tmp_path):
     rc, out = _dry_run(
         "train_queue.sh", "configs/lfm2.5-1.2b.yaml", "configs/functiongemma-270m.yaml",
@@ -126,6 +144,26 @@ def test_queue_sets_up_once_and_stops_the_pod(tmp_path):
     # a dry run pushes nothing, so "terminate" must fall back to "stop": never delete unpushed results
     assert "+ stop pod pod123" in out and "terminate pod" not in out
     assert (tmp_path / "queue" / "summary.txt").read_text().count("ok ") == 2
+
+
+def test_queue_has_a_spend_guard(tmp_path):
+    code, out = _dry_run("train_queue.sh", "configs/calib_qwen2.5-1.5b.yaml", WORK=str(tmp_path), MAX_MINUTES="90")
+    assert code == 0, out
+    assert "watchdog: stop pod" in out and "after 90 min" in out
+
+
+def test_scripted_data_is_the_same_in_any_number_of_processes(tmp_path):
+    import os
+
+    env = {**os.environ, "PYTHONPATH": f"{REPO}:{REPO / 'code/rl_training_so101/src'}", "MUJOCO_GL": "disable"}
+    rows = {}
+    for w in (1, 3):
+        r = subprocess.run([sys.executable, str(REPO / "scripts/make_teacher_data.py"), "--n", "12", "--workers", str(w), "--out", str(tmp_path / str(w))], capture_output=True, text=True, env=env)
+        if "robotstudio_so101" in r.stderr and r.returncode:
+            pytest.skip("SO-101 assets not fetched")
+        assert r.returncode == 0, r.stderr[-800:]
+        rows[w] = [{k: v for k, v in json.loads(line).items() if k != "seconds"} for line in open(tmp_path / str(w) / "episodes.jsonl")]
+    assert rows[1] == rows[3]
 
 
 def test_calibration_is_short():
