@@ -147,7 +147,8 @@ def sft_args(
         "trainer.save_freq=-1",  # only the last step is saved (verl always saves the last step)
         "trainer.max_ckpt_to_keep=1",
         "trainer.resume_mode=disable",
-        "checkpoint.save_contents=[model,extra,hf_model]",
+        # GRPO, merge and push all read the Hugging Face copy; the FSDP shard was a second 6 GB write.
+        "checkpoint.save_contents=[extra,hf_model]",
     ]
     if s.get("max_steps"):
         args.append(f"trainer.total_training_steps={s['max_steps']}")
@@ -222,6 +223,14 @@ def grpo_args(cfg: dict, flash_attn: bool = True) -> list[str]:
         # the actor's old_log_prob forward pass.
         "actor_rollout_ref.rollout.calculate_log_probs=True",
         f"algorithm.rollout_correction.bypass_mode={bool(sp['bypass_old_log_prob'])}",
+        # Prompts are a few hundred rows of text: load them in the trainer process. verl's default of
+        # 8 DataLoader processes per loader costs start-up time and one of them, killed while Ray
+        # shut down, raised in the trainer after the last step (A100 calibration, 12 Dec).
+        "data.dataloader_num_workers=0",
+        # A GRPO checkpoint is only merged into the final model. The AdamW state is twice the size
+        # of the weights (calibration: 113 s per save with it) and only a resumed run reads it.
+        "actor_rollout_ref.actor.checkpoint.save_contents="
+        + ("[model,optimizer,extra]" if sp.get("save_optimizer") else "[model,extra]"),
     ]
     kw = cfg.get("chat_template_kwargs") or {}
     args += [f"+data.apply_chat_template_kwargs.{k}={json.dumps(v)}" for k, v in kw.items()]
@@ -297,6 +306,22 @@ def grpo_step_seconds(log: Path) -> float | None:
         return None
     vals.sort()
     return vals[len(vals) // 2]
+
+
+def grpo_last_step(log: Path) -> int | None:
+    """Number of the last GRPO step that ran to its end (the last step line with a step time)."""
+    steps = [int(m) for m in re.findall(r"step:(\d+) - [^\n]*?timing_s/step:", log.read_text(errors="ignore"))]
+    return max(steps) if steps else None
+
+
+def grpo_finished(log: Path, ckpt_dir: Path) -> bool:
+    """True when the newest checkpoint is of the last step the log shows, i.e. training itself
+    ended and only shutting down failed."""
+    try:
+        saved = int((ckpt_dir / "latest_checkpointed_iteration.txt").read_text().strip())
+    except (OSError, ValueError):
+        return False
+    return saved == grpo_last_step(log) and (ckpt_dir / f"global_step_{saved}" / "actor").is_dir()
 
 
 def grpo_phase_seconds(log: Path) -> dict[str, float]:
@@ -385,6 +410,10 @@ def validate(paths: list[str], verl_config_dir: str | None) -> int:
                         assert arr.rollout.n == g["group_size"] and c.data.train_batch_size == g["batch_size"]
                         assert arr.actor.ppo_mini_batch_size == g["mini_batch_size"]
                         assert arr.rollout.agent.num_workers == sim_workers(sp["sim_workers"])
+                        assert c.data.dataloader_num_workers == 0
+                        assert ("optimizer" in arr.actor.checkpoint.save_contents) == bool(sp.get("save_optimizer"))
+                        assert "model" in arr.actor.checkpoint.save_contents
+                        assert "hf_model" in s.checkpoint.save_contents
                         rmpad = cfg["use_remove_padding"] and fa
                         assert s.model.use_remove_padding == rmpad and c.actor_rollout_ref.model.use_remove_padding == rmpad
                         if not fa:
@@ -452,6 +481,9 @@ def main() -> None:
     s.add_argument("--model", required=True)
     s.add_argument("--data", required=True)
     s.add_argument("--out", required=True)
+    s = sub.add_parser("grpo-finished", help="exit 0 if the GRPO log and checkpoint show a completed run")
+    s.add_argument("log", type=Path)
+    s.add_argument("ckpt_dir", type=Path)
     s = sub.add_parser("grpo-args")
     s.add_argument("config")
     s.add_argument("--no-flash-attn", action="store_true", help="box has no flash_attn: SDPA, remove-padding off")
@@ -465,6 +497,7 @@ def main() -> None:
     s = sub.add_parser("grpo-step-seconds")
     s.add_argument("log", type=Path)
     s.add_argument("--phases", action="store_true", help="JSON of the median seconds per phase instead of the step time")
+    s.add_argument("--overhead", type=float, help="stage seconds: print what is left after the steps (start-up, step-0 validation, shutdown)")
     s = sub.add_parser("push")
     s.add_argument("folder", type=Path)
     s.add_argument("--repo", required=True)
@@ -487,6 +520,8 @@ def main() -> None:
             print(json.dumps(cfg, indent=2))
     elif a.cmd == "sft-args":
         print("\n".join(sft_args(load_run(a.config), a.data, a.out, a.project, a.logger, a.gpus, flash_attn=not a.no_flash_attn)))
+    elif a.cmd == "grpo-finished":
+        sys.exit(0 if grpo_finished(a.log, a.ckpt_dir) else 1)
     elif a.cmd == "grpo-env":
         for k, v in grpo_env(load_run(a.config), a.model, a.data, a.out).items():
             print(f"export {k}={v!r}".replace("'", ""))
@@ -497,7 +532,10 @@ def main() -> None:
     elif a.cmd == "meta":
         write_meta(load_run(a.config), a.out, a.set)
     elif a.cmd == "grpo-step-seconds":
-        if a.phases:
+        if a.overhead is not None:
+            steps = sum(float(m) for m in re.findall(r"timing_s/step:([0-9.]+)", a.log.read_text(errors="ignore")))
+            print(f"{max(0.0, a.overhead - steps):.0f}")
+        elif a.phases:
             print(json.dumps(grpo_phase_seconds(a.log), separators=(",", ":")))
         else:
             v = grpo_step_seconds(a.log)
