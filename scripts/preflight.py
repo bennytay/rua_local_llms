@@ -84,7 +84,7 @@ def main() -> None:
         # (Qwen3.5) reads parameter types from them and returns every value as a string without.
         schemas = [OpenAIFunctionToolSchema.model_validate(t) for t in tools]
         full = tok.apply_chat_template(messages, tools=tools, tokenize=True, **kw)
-        full = full["input_ids"] if isinstance(full, dict) else full
+        full = full["input_ids"] if hasattr(full, "keys") else full  # transformers 5: BatchEncoding (not a dict)
         lengths.append(len(full))
         for m, text in assistant_segments(tok, messages, tools, kw, warnings):
             ids = tok.encode(text, add_special_tokens=False)
@@ -127,7 +127,7 @@ def main() -> None:
     all_len = []
     for m, t in zip(df["messages"], df["tools"]):
         ids = tok.apply_chat_template(json.loads(m), tools=json.loads(t), tokenize=True, **kw)
-        all_len.append(len(ids["input_ids"] if isinstance(ids, dict) else ids))
+        all_len.append(len(ids["input_ids"] if hasattr(ids, "keys") else ids))
     over = [(task, n) for task, n in zip(df["task"], all_len) if n > cfg["sft"]["max_length"]]
     print(f"all {len(all_len)} episodes: tokens max {max(all_len)}, over sft.max_length: {len(over)}")
     if over:

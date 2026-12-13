@@ -10,6 +10,7 @@
 # queue. Per-run logs go to $WORK/queue/<run_id>.log and a summary to $WORK/queue/summary.txt.
 #
 # MAX_MINUTES=<n> stops the pod after n minutes even if the queue is still going (spend guard).
+# Without a network volume a stop wipes the container disk: set it well above the expected run time.
 # AUTO_STOP (default "stop") says what happens to the pod when the queue ends, whatever the outcome:
 #   stop       stop the pod: the GPU is released, the volume is kept (and billed at the storage rate)
 #   terminate  delete the pod and its volume, but only if every run succeeded and was pushed;
