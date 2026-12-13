@@ -69,7 +69,7 @@ class Recorder:
 
     def __init__(self, env: SO101Env):
         self.env = env
-        self.messages = initial_messages(env)
+        self.messages = env.initial_messages() if hasattr(env, "initial_messages") else initial_messages(env)
         self.n_calls = 0
 
     def turn(self, calls: list[tuple[str, dict]], text: str = "") -> list[str]:

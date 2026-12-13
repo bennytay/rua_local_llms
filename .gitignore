@@ -19,3 +19,4 @@ code/tensquared/workspace/
 code/tensquared/web/node_modules/
 code/tensquared/web/dist/
 *.vllm.log
+external/
