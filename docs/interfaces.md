@@ -67,3 +67,37 @@ One line per episode, appended as each finishes (re-running resumes):
 | tool_calls | `[{turn, name, args, result, format, malformed}]` |
 | raw_outputs | model text per turn |
 | error, harness, time | |
+
+## LIBERO: `rua.libero_env`, `rua.libero_expert`
+
+LIBERO-Spatial, LIBERO-Object and LIBERO-PRO Position behind the same text + tool interface.
+Install with `scripts/setup_libero.sh` (own venv, Python 3.11, state only: no GL, GPU or torch).
+
+| registry names | split / group | LIBERO source |
+|---|---|---|
+| libero_spatial_0..9 | libero_spatial | `libero_spatial`, LIBERO suite order |
+| libero_object_0..9 | libero_object | `libero_object` |
+| libero_pro_pos_spatial_0..9, libero_pro_pos_object_0..9 | libero_pro_position | LIBERO-PRO `libero_*_swap` (objects trade places; leaderboard "Pos"). Files are on HF only. |
+
+`resolve("all")` stays SO-101 only; select these with `libero` or a group name.
+
+- Observation: privileged poses as text, `<name> position: (x=.., y=.., z=..) cm, size X x Y x Z cm`
+  (bounding-box centre and extent), then `holding: <name|nothing>` and `actions remaining`.
+  Frame as SO-101: origin under the robot base, +x forward, +y left, z=0 on the surface the
+  objects stand on, cm. Instances of a category are numbered by distance from the base, never by
+  BDDL id (`_1` is always the target), and `holding` names whatever is held, so the text never
+  says which object is the target.
+- Prompt: `rua.libero_env.SYSTEM_PROMPT` = the SO-101 prompt with a Franka line (7 joints, reach
+  about 85 cm, fingers open 8 cm and close along y) and object-generic grasp hints. Tools are the
+  same `TOOL_SCHEMAS`; `env.initial_messages()` replaces `so101_rl.prompts.initial_messages`.
+- Actions: `move_to` drives LIBERO's OSC_POSE controller in Cartesian steps (gripper down, fixed
+  yaw) until within 4 mm or 150 steps (7.5 s), then reports an unreachable target like SO-101.
+  Same 20-action budget and 4 calls per turn.
+- Success: LIBERO's own `check_success()` (the BDDL goal), checked after every low-level step, as
+  LIBERO's eval loop does. `outcome.success_at_end` also records the state at the end.
+- Start states: eval seed `1_000_000 + k` uses official init state `k % 50`, so `--seeds 50` is the
+  official protocol (50 episodes per task). Seeds from 2_000_000 (SFT) sample fresh layouts from the
+  BDDL regions instead.
+- Expert: `libero_expert_actions(env)` plans grasp, carry and release from privileged state, tries
+  candidate grasp points in the sim and rewinds, and returns the first plan that succeeds.
+  `scripts/make_libero_data.py` writes SFT data in the SO-101 format; `eval_all.py --models scripted --tasks libero` runs it.

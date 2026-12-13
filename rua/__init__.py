@@ -5,6 +5,8 @@ Modules:
   tasks     train and held-out task registry (no mujoco imports)
   env       RuaEnv, the multi-object SO-101 env behind every task
   policies  scripted expert and random floor policies
+  libero_env, libero_expert
+            LIBERO-Spatial / -Object / LIBERO-PRO Position behind the same text + tool interface
   runner    episode loop against any OpenAI-compatible endpoint, per-episode JSONL
   lineup    the models in the size sweep
 """
