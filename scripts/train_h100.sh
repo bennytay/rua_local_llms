@@ -209,6 +209,16 @@ if has data; then
     N_CLAUDE=$(SWEEP show "$CONFIG" --get teacher_data.claude_episodes)
     run "$PY" "$REPO/scripts/make_teacher_data.py" --teacher scripted --n "$N_SCRIPTED" --recovery-frac "$REC" --out "$WORK/data/sft/scripted"
     PARTS=("$WORK/data/sft/scripted")
+    N_LIBERO=$(SWEEP show "$CONFIG" --get teacher_data.libero_episodes 2>/dev/null || echo 0)
+    if [[ "${N_LIBERO:-0}" =~ ^[1-9] ]]; then
+      # LIBERO pins robosuite 1.4 / numpy<2 / python 3.11, so it gets its own venv next to the main one.
+      LVENV="$FAST/venv-libero"
+      [[ -x "$LVENV/bin/python" ]] || run uv venv -q --python 3.11 "$LVENV"
+      run env VIRTUAL_ENV="$LVENV" PATH="$LVENV/bin:$PATH" LIBERO_SKIP_PRO=1 bash "$REPO/scripts/setup_libero.sh"
+      run env MUJOCO_GL=glx "$LVENV/bin/python" "$REPO/scripts/make_libero_data.py" \
+        --tasks "$(SWEEP show "$CONFIG" --get teacher_data.libero_tasks)" --n "$N_LIBERO" --out "$WORK/data/sft/libero"
+      PARTS+=("$WORK/data/sft/libero")
+    fi
     if [[ "$N_CLAUDE" -gt 0 ]]; then
       run "$PY" "$REPO/scripts/make_teacher_data.py" --teacher claude --n "$N_CLAUDE" --seed0 100000 \
         --model "$(SWEEP show "$CONFIG" --get teacher_data.claude_model)" --out "$WORK/data/sft/claude"
@@ -216,7 +226,7 @@ if has data; then
     fi
     run "$PY" "$REPO/scripts/make_teacher_data.py" --merge "${PARTS[@]}" --out "$SFT_DATA"
   fi
-  if [[ ! -f "$RL_DATA/train.parquet" ]]; then
+  if has grpo && [[ ! -f "$RL_DATA/train.parquet" ]]; then
     run "$PY" "$RL/scripts/make_dataset.py" --out "$RL_DATA" \
       --tasks "$(SWEEP show "$CONFIG" --get tasks | tr -d '[]" ' )" \
       --n-train "$(SWEEP show "$CONFIG" --get grpo.n_train)" --n-val "$(SWEEP show "$CONFIG" --get grpo.n_val)"

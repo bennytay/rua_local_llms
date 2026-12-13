@@ -131,7 +131,8 @@ def sft_args(
         f"data.max_length={s['max_length']}",
         f"data.train_batch_size={s['batch_size']}",
         f"data.micro_batch_size_per_gpu={s['micro_batch_size']}",
-        "data.truncation=error",
+        # a rare over-long episode loses its tail instead of killing the run (preflight counts them)
+        "data.truncation=right",
         f"model.path={cfg['model']}",
         f"model.use_remove_padding={cfg['use_remove_padding']}",
         f"model.enable_gradient_checkpointing={bool(s.get('gradient_checkpointing', False))}",

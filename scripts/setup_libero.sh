@@ -22,7 +22,8 @@ $PIP install -r requirements-libero.txt
 
 # LIBERO-PRO Position files (libero_spatial_swap, libero_object_swap) from its HF dataset.
 B="$DEST/libero/libero"
-if [ ! -d "$B/bddl_files/libero_spatial_swap" ] || [ ! -d "$B/init_files/libero_object_swap" ]; then
+# LIBERO_SKIP_PRO=1 skips them (only evaluation uses them; SFT data generation does not)
+if [ "${LIBERO_SKIP_PRO:-0}" != 1 ] && { [ ! -d "$B/bddl_files/libero_spatial_swap" ] || [ ! -d "$B/init_files/libero_object_swap" ]; }; then
   TMP=$(mktemp -d)
   if python - "$TMP" <<'PY'
 import sys
