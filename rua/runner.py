@@ -22,7 +22,7 @@ from pathlib import Path
 from .env import RuaEnv
 from .families import Family, ToolCall, get_family, model_size_b
 from .policies import RandomPolicy, scripted_actions
-from .tasks import TASKS
+from .tasks import TASKS, is_libero
 
 from so101_rl.prompts import MAX_CALLS_PER_TURN, TOOL_SCHEMAS, execute_tool, initial_messages  # noqa: E402
 
@@ -154,8 +154,8 @@ class PlanPolicy:
         self.plan = None
 
     async def step(self, messages):
-        if self.plan is None:
-            self.plan = list(self.plan_fn())
+        if self.plan is None:  # in a thread: the LIBERO expert simulates its candidates
+            self.plan = await asyncio.to_thread(lambda: list(self.plan_fn()))
         t0 = time.perf_counter()
         if not self.plan:
             return Turn(raw="Done.", calls=[], fmt=None, turn_s=time.perf_counter() - t0)
@@ -167,8 +167,26 @@ class PlanPolicy:
 BASELINES = ("scripted", "random")
 
 
-def make_baseline(name: str, env: RuaEnv, seed: int) -> PlanPolicy:
+def make_env(task: str, seed: int, max_actions: int = 20):
+    """RuaEnv for the SO-101 tasks, LiberoEnv for the LIBERO ones (same tool API)."""
+    if is_libero(task):
+        from .libero_env import LiberoEnv
+
+        return LiberoEnv(task, seed, max_actions)
+    return RuaEnv(task, seed, max_actions)
+
+
+def env_messages(env) -> list[dict]:
+    """Opening messages: the env's own system prompt if it has one (LIBERO), else the SO-101 one."""
+    return env.initial_messages() if hasattr(env, "initial_messages") else initial_messages(env)
+
+
+def make_baseline(name: str, env, seed: int) -> PlanPolicy:
     if name == "scripted":
+        if is_libero(env.task):
+            from .libero_expert import libero_expert_actions
+
+            return PlanPolicy(lambda: libero_expert_actions(env))
         return PlanPolicy(lambda: scripted_actions(env))
     if name == "random":
         return PlanPolicy(lambda: RandomPolicy(seed).actions())
@@ -188,10 +206,10 @@ class ModelInfo:
 
 async def run_episode(policy, info: ModelInfo, task: str, seed: int, run_id: str,
                       max_actions: int = 20, max_turns: int | None = None) -> dict:
-    env = await asyncio.to_thread(RuaEnv, task, seed, max_actions)
+    env = await asyncio.to_thread(make_env, task, seed, max_actions)
     if isinstance(policy, str):
         policy = make_baseline(policy, env, seed)
-    msgs = initial_messages(env)
+    msgs = env_messages(env)
     native = getattr(policy, "family", None).parser if hasattr(policy, "family") else None
     turns: list[Turn] = []
     tool_calls: list[dict] = []
@@ -237,6 +255,8 @@ async def run_episode(policy, info: ModelInfo, task: str, seed: int, run_id: str
     except Exception as e:  # scored as it stands
         error, end_reason = f"{type(e).__name__}: {e}"[:500], "error"
     score, outcome = await asyncio.to_thread(env.reward)
+    if is_libero(task):
+        env.close()  # back to the per-task pool
     spec = TASKS[task]
     llm_turns = [x.turn_s for x in turns if x.fmt != "scripted"] if turns else []
     fmts = [x.fmt for x in turns if x.calls]

@@ -19,6 +19,10 @@ Any OpenAI-compatible endpoint works. Examples:
   python scripts/eval_all.py --models claude-opus-5-5 --family api --base-url https://api.anthropic.com/v1/ \
       --api-key-env ANTHROPIC_API_KEY --tool-choice auto
 
+  # LIBERO-Spatial, LIBERO-Object and LIBERO-PRO Position (official protocol: 50 init states per task)
+  python scripts/eval_all.py --models scripted --tasks libero --seeds 50
+  python scripts/eval_all.py --models Qwen/Qwen2.5-1.5B-Instruct --tasks libero_spatial,libero_object --seeds 50
+
   # zero-shot smoke run: 1 seed on 5 tasks, flags format breakage
   python scripts/eval_all.py --models all --serve vllm --smoke
 
@@ -90,8 +94,9 @@ def main() -> None:
     p.add_argument("--models", default="all", help="'all', lineup labels, HF ids / served names, or scripted,random")
     p.add_argument("--family", help="force a parser family (qwen2.5, qwen3.5, lfm2.5, functiongemma, api)")
     p.add_argument("--label", help="results label (single model only)")
-    p.add_argument("--tasks", default="all", help="all | train | held_out | group | comma list")
-    p.add_argument("--seeds", type=int, default=5, help="episodes per task (seeds 1_000_000..)")
+    p.add_argument("--tasks", default="all", help="all (every SO-101 task) | train | held_out | libero | libero_spatial | libero_object | "
+                        "libero_pro_position | group | comma list")
+    p.add_argument("--seeds", type=int, default=5, help="episodes per task (seeds 1_000_000..; on LIBERO tasks seed k is official init state k)")
     p.add_argument("--smoke", action="store_true", help=f"1 seed on {SMOKE_TASKS}")
     p.add_argument("--serve", choices=["none", "vllm"], default="none")
     p.add_argument("--base-url", default="http://localhost:8000/v1")
