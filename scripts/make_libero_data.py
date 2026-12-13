@@ -82,12 +82,13 @@ def main() -> None:
 
     tasks = resolve(args.tasks)
     per = -(-args.n // len(tasks))
-    # grouped by task, so each worker builds few LIBERO scenes (~8 s each) and reuses them
+    # grouped by task in chunks of 4: few scene builds (~8 s each), and slow tasks (the drawer,
+    # up to minutes per episode) still spread over many workers
     jobs = [(k, t, SFT_SEED_OFFSET + args.seed0 + k, args.max_actions)
             for j, t in enumerate(tasks) for k in range(j * per, (j + 1) * per)][: args.n]
     rows = []
     with ProcessPoolExecutor(args.workers) as pool:
-        for k, row in enumerate(pool.map(_episode, jobs, chunksize=max(1, min(per, 16))), 1):
+        for k, row in enumerate(pool.map(_episode, jobs, chunksize=4), 1):
             rows.append(row)
             if k % 20 == 0 or k == len(jobs):
                 print(f"{k}/{len(jobs)} episodes, {sum(r['success'] for r in rows)} successful", flush=True)

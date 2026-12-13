@@ -122,12 +122,24 @@ def main() -> None:
     except Exception as e:
         failures.append(f"verl MultiTurnSFTDataset: {type(e).__name__}: {e}")
 
+    # every episode's length (tokenizing only, a few seconds): SFT truncates over-long ones on the
+    # right, which is fine for a handful but not for a whole task
+    all_len = []
+    for m, t in zip(df["messages"], df["tools"]):
+        ids = tok.apply_chat_template(json.loads(m), tools=json.loads(t), tokenize=True, **kw)
+        all_len.append(len(ids["input_ids"] if isinstance(ids, dict) else ids))
+    over = [(task, n) for task, n in zip(df["task"], all_len) if n > cfg["sft"]["max_length"]]
+    print(f"all {len(all_len)} episodes: tokens max {max(all_len)}, over sft.max_length: {len(over)}")
+    if over:
+        by_task = {}
+        for task, _ in over:
+            by_task[task] = by_task.get(task, 0) + 1
+        msg = f"{len(over)} episodes > sft.max_length {cfg['sft']['max_length']} (truncated): {by_task}"
+        (failures if len(over) > 0.01 * len(all_len) else warnings).append(msg)
     g = cfg["grpo"]
     longest = max(lengths) if lengths else 0
-    if longest > cfg["sft"]["max_length"]:
-        failures.append(f"longest episode {longest} tokens > sft.max_length {cfg['sft']['max_length']}")
     if longest > g["max_prompt_length"] + g["max_response_length"]:
-        failures.append("longest episode exceeds grpo.max_prompt_length + max_response_length")
+        warnings.append("longest sampled episode exceeds grpo.max_prompt_length + max_response_length (only matters for GRPO tasks)")
 
     print(f"{cfg['run_id']}: {len(rows)} episodes, tokens per episode {min(lengths)}-{longest}, parser {cfg['tool_format']}")
     for w in dict.fromkeys(warnings):
