@@ -1,0 +1,16 @@
+# LIBERO / LIBERO-PRO, state only (rua.libero_env). Tested with Python 3.11, 13 Dec 2026.
+robosuite==1.4.0
+mujoco==3.3.7  # 3.3.0 lacks APIs the SO-101 env uses; 4.x breaks robosuite 1.4
+numpy<2
+bddl==1.0.1
+easydict
+gym==0.25.2
+termcolor
+numba
+scipy
+matplotlib
+pyyaml
+openai>=1.40
+pandas
+pyarrow
+huggingface_hub

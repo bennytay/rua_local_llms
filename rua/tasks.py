@@ -126,7 +126,48 @@ _TASKS = [
     TaskSpec("place_small_block", "place", "held_out", "shape", (_place("small red block"),), objects=(RED_SMALL_BLOCK,)),
 ]
 
+# ------------------------------------------------------------------------------ LIBERO
+# Same text + tool interface on LIBERO's Franka (rua.libero_env). Task order = LIBERO's suite order,
+# so libero_spatial_3 is LIBERO-Spatial task 3. LIBERO-PRO "Position" is its swap perturbation of
+# the same tasks (objects trade places), the "Pos" column of the LIBERO-PRO leaderboard.
+LIBERO_SPATIAL = (
+    "pick_up_the_black_bowl_between_the_plate_and_the_ramekin_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_next_to_the_ramekin_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_from_table_center_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_on_the_cookie_box_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_in_the_top_drawer_of_the_wooden_cabinet_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_on_the_ramekin_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_next_to_the_cookie_box_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_on_the_stove_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_next_to_the_plate_and_place_it_on_the_plate",
+    "pick_up_the_black_bowl_on_the_wooden_cabinet_and_place_it_on_the_plate",
+)
+LIBERO_OBJECT = tuple(f"pick_up_the_{o}_and_place_it_in_the_basket" for o in (
+    "alphabet_soup", "cream_cheese", "salad_dressing", "bbq_sauce", "ketchup",
+    "tomato_sauce", "butter", "milk", "chocolate_pudding", "orange_juice"))
+LIBERO_SUITES = {  # registry prefix -> (LIBERO folder, task names, split/group)
+    "libero_spatial": ("libero_spatial", LIBERO_SPATIAL, "libero_spatial"),
+    "libero_object": ("libero_object", LIBERO_OBJECT, "libero_object"),
+    "libero_pro_pos_spatial": ("libero_spatial_swap", LIBERO_SPATIAL, "libero_pro_position"),
+    "libero_pro_pos_object": ("libero_object_swap", LIBERO_OBJECT, "libero_pro_position"),
+}
+
+
+def _libero_language(name: str) -> str:
+    s = name.replace("_", " ")
+    return s[0].upper() + s[1:] + ", then say you are done."
+
+
+for _prefix, (_folder, _names, _group) in LIBERO_SUITES.items():
+    for _i, _n in enumerate(_names):
+        _TASKS.append(TaskSpec(f"{_prefix}_{_i}", "libero", _group, _group, (_libero_language(_n),), objects=(),
+                               meta={"folder": _folder, "libero_name": _n, "language": _n.replace("_", " ")}))
+
 TASKS: dict[str, TaskSpec] = {t.name: t for t in _TASKS}
+
+
+def is_libero(task: str) -> bool:
+    return TASKS[task].kind == "libero"
 
 
 def train_tasks() -> list[str]:
@@ -142,8 +183,10 @@ def resolve(selection: str) -> list[str]:
     out = []
     for part in selection.split(","):
         part = part.strip()
-        if part == "all":
-            out += list(TASKS)
+        if part == "all":  # every SO-101 task; LIBERO is selected with "libero" or its groups
+            out += [n for n in TASKS if not is_libero(n)]
+        elif part == "libero":
+            out += [n for n in TASKS if is_libero(n)]
         elif part == "train":
             out += train_tasks()
         elif part in ("held_out", "heldout"):
