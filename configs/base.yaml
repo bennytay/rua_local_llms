@@ -2,7 +2,8 @@
 # overrides only what is about the model itself (path, tool-call format, chat template), so the
 # runs differ in the model and nothing else. Change a value here, not in a model file.
 
-tasks: [reach, lift, place]           # training tasks (the eval harness owns the held-out ones)
+tasks: [reach, lift, place, place_distractors]  # GRPO tasks (the eval harness owns the held-out ones);
+                                      # SFT data uses rua.tasks.train_tasks(), the same 4
 max_actions: 20
 
 teacher_data:                         # scripts/make_teacher_data.py, made once and shared

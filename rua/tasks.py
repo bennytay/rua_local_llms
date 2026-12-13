@@ -10,6 +10,15 @@ GRPO data from so101_rl and these evals agree. Held-out tasks change one thing e
   skill      new skill composed of known motions       stack
   shape      object is not the 3 cm cube               lift_cylinder, place_cylinder,
                                                        lift_small_block, place_small_block
+
+One more train task, not in SO101Env (split train, group distractor):
+
+  place_distractors  pick the named coloured block and place it on the green disc, with 1 to 3
+                     differently coloured blocks on the table. Colour and count are drawn per seed
+                     (rua.env.RuaEnv), so the instruction is the only way to tell which block. It
+                     fails if any other block ends up on the disc. Separates model sizes (the 1.5B
+                     saturates place), mirrors LIBERO's multi-object pick-and-place, and matches the
+                     real-arm demo.
 """
 
 from __future__ import annotations
@@ -54,6 +63,16 @@ BLUE_CUBE = Obj("blue cube", rgba=(0.15, 0.3, 0.9, 1))
 RED_CYLINDER = Obj("red cylinder", shape="cylinder", size=(0.013, 0.02), mass=0.03)
 RED_SMALL_BLOCK = Obj("small red block", size=(0.01, 0.01, 0.01), mass=0.015)
 
+# Blocks for place_distractors: 3 cm cubes like the train cube. No green: the target disc is green.
+BLOCK_COLOURS = {
+    "red": (0.9, 0.15, 0.15, 1),
+    "blue": (0.15, 0.3, 0.9, 1),
+    "yellow": (0.95, 0.85, 0.1, 1),
+    "purple": (0.55, 0.2, 0.75, 1),
+    "orange": (1.0, 0.5, 0.05, 1),
+}
+BLOCKS = {c: Obj(f"{c} block", rgba=rgba) for c, rgba in BLOCK_COLOURS.items()}
+
 
 @dataclass(frozen=True)
 class TaskSpec:
@@ -67,8 +86,9 @@ class TaskSpec:
     spawn_theta: tuple = SPAWN_THETA
     meta: dict = field(default_factory=dict)
 
-    def instruction(self, seed: int) -> str:
-        return self.instructions[seed % len(self.instructions)]
+    def instruction(self, seed: int, **fmt) -> str:
+        text = self.instructions[seed % len(self.instructions)]
+        return text.format(**fmt) if fmt else text
 
     @property
     def has_disc(self) -> bool:
@@ -95,6 +115,13 @@ _TASKS = [
     TaskSpec("reach", "reach", "train", "train", (REACH,)),
     TaskSpec("lift", "lift", "train", "train", (LIFT,)),
     TaskSpec("place", "place", "train", "train", (PLACE,)),
+    # ------------------------------------------------- train: named block among distractors
+    # objects are drawn per seed by RuaEnv (target block first); {colour} names the target block.
+    TaskSpec("place_distractors", "place", "train", "distractor", (
+        "Pick up the {colour} block and place it on the green target disc, release it, then say you are done.",
+        "Put the {colour} block on the green target disc and release it. Leave the other blocks where they are. Say when you are done.",
+        "Move the {colour} block onto the green disc, let go of it, then say you are done.",
+    ), objects=(), meta={"colours": tuple(BLOCK_COLOURS), "n_distractors": (1, 3)}),
     # -------------------------------------------------------------- held out: position
     TaskSpec("reach_side", "reach", "held_out", "position", (REACH,), spawn_r=SIDE_R, spawn_theta=SIDE_THETA),
     TaskSpec("lift_side", "lift", "held_out", "position", (LIFT,), spawn_r=SIDE_R, spawn_theta=SIDE_THETA),

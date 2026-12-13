@@ -5,6 +5,7 @@ rebuilds the identical simulator state from `extra_info.sim`, so the observation
 prompt matches what the policy is acting on.
 
     python scripts/make_dataset.py --out data/so101 --tasks reach,lift,place
+    PYTHONPATH=../..:src python scripts/make_dataset.py --tasks reach,lift,place,place_distractors  # rua tasks
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import numpy as np
 import pandas as pd
 
 from so101_rl.prompts import initial_messages
-from so101_rl.sim.env import TASKS, SO101Env, build_model
+from so101_rl.sim.env import build_model, known_tasks, make_env
 
 VAL_SEED_OFFSET = 1_000_000  # keeps validation episodes disjoint from training ones
 
@@ -31,7 +32,7 @@ def make_rows(
     for i in range(n):
         task = str(rng.choice(tasks, p=weights))
         seed = seed0 + i
-        env = SO101Env(task=task, seed=seed, max_actions=max_actions, model=model)
+        env = make_env(task, seed=seed, max_actions=max_actions, model=model)
         record_video = n_videos[task] < videos_per_task
         n_videos[task] += record_video
         rows.append(
@@ -56,7 +57,7 @@ def make_rows(
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", type=Path, default=Path("data/so101"))
-    p.add_argument("--tasks", default="reach,lift,place", help=f"comma-separated subset of {TASKS}")
+    p.add_argument("--tasks", default="reach,lift,place", help=f"comma-separated subset of {known_tasks()}")
     p.add_argument("--weights", default=None, help="comma-separated sampling weights for --tasks")
     p.add_argument("--n-train", type=int, default=4096)
     p.add_argument("--n-val", type=int, default=128)
@@ -65,9 +66,9 @@ def main() -> None:
     args = p.parse_args()
 
     tasks = args.tasks.split(",")
-    unknown = set(tasks) - set(TASKS)
+    unknown = set(tasks) - set(known_tasks())
     if unknown:
-        p.error(f"unknown tasks {unknown}; choose from {TASKS}")
+        p.error(f"unknown tasks {unknown}; choose from {known_tasks()} (rua tasks need rua_local_llms on PYTHONPATH)")
     w = np.array([float(x) for x in args.weights.split(",")] if args.weights else [1.0] * len(tasks))
     if len(w) != len(tasks):
         p.error("--weights must have one entry per task")

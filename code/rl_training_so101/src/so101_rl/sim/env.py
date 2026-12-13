@@ -443,3 +443,24 @@ class SO101Env:
         if hasattr(self, "_renderer"):
             self._renderer.close()
             del self._renderer
+
+
+def make_env(task: str, seed: int = 0, max_actions: int = 20, model: mujoco.MjModel | None = None) -> SO101Env:
+    """SO101Env for its own tasks; any other task (e.g. place_distractors) comes from the
+    rua_local_llms task registry (rua.env.RuaEnv, a SO101Env subclass), which must be importable."""
+    if task in TASKS:
+        return SO101Env(task=task, seed=seed, max_actions=max_actions, model=model)
+    try:
+        from rua.env import RuaEnv
+    except ImportError as e:
+        raise ValueError(f"task {task!r} is not one of {TASKS} and rua (rua_local_llms) is not on PYTHONPATH") from e
+    return RuaEnv(task, seed=seed, max_actions=max_actions)
+
+
+def known_tasks() -> tuple[str, ...]:
+    """TASKS plus the SO-101 tasks of the rua registry when it is importable."""
+    try:
+        from rua.tasks import TASKS as registry, is_libero
+    except ImportError:
+        return TASKS
+    return tuple(dict.fromkeys([*TASKS, *(t for t in registry if not is_libero(t))]))

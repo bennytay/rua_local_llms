@@ -29,10 +29,24 @@ import mlx_server  # noqa: E402
 
 
 def test_registry():
-    assert train_tasks() == ["reach", "lift", "place"]
+    assert train_tasks() == ["reach", "lift", "place", "place_distractors"]
     assert len(held_out_tasks()) >= 10
     assert set(resolve("shape")) == {"lift_cylinder", "place_cylinder", "lift_small_block", "place_small_block"}
-    assert resolve("train,stack") == ["reach", "lift", "place", "stack"]
+    assert resolve("train,stack") == ["reach", "lift", "place", "place_distractors", "stack"]
+
+
+def test_distractor_task_fails_on_wrong_block():
+    """The expert's motions aimed at a distractor put it on the disc; that must not count."""
+    for seed in (1_000_000, 1_000_001):
+        env = RuaEnv("place_distractors", seed)
+        assert 2 <= len(env.objects) <= 4 and env.target_colour in env.task_instruction()
+        cube = env._cube_body
+        env._cube_body = env._obj_body[1]
+        plan = scripted_actions(env)
+        env._cube_body = cube
+        for name, args in plan:
+            execute_tool(env, name, args)
+        assert env.other_on_target() and not env.success()
 
 
 @pytest.mark.parametrize("task", ["reach", "lift", "place"])
@@ -76,7 +90,7 @@ def test_pressing_without_release_fails(task):
 
 
 def test_doing_nothing_fails():
-    for task in TASKS:
+    for task in resolve("all"):  # SO-101 tasks; LIBERO tasks are not RuaEnv scenes
         assert not RuaEnv(task, 3).success()
 
 

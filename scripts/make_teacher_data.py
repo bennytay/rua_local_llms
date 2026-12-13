@@ -15,6 +15,7 @@ Teachers:
             ANTHROPIC_API_KEY.
 
     python scripts/make_teacher_data.py --teacher scripted --n 3000 --out data/sft/scripted
+    python scripts/make_teacher_data.py --teacher scripted --tasks place_distractors --n 1000 --out data/sft/distractors
     python scripts/make_teacher_data.py --teacher claude --n 300 --out data/sft/claude
     python scripts/make_teacher_data.py --merge data/sft/scripted data/sft/claude --out data/sft/mix
 
@@ -51,14 +52,25 @@ PRICES = {"claude-opus-5-5": (4.0, 20.0, 0.20), "claude-sonnet-5-5": (2.0, 10.0,
 
 
 def train_tasks() -> list[str]:
-    """Training tasks from the sweep's task registry when present, else the snapshot's tasks."""
+    """Training tasks of the registry (reach, lift, place, place_distractors), else SO101Env's."""
     try:
-        from rua.tasks import train_tasks as registry  # type: ignore
+        from rua.tasks import is_libero, train_tasks as registry  # type: ignore
 
-        names = [t if isinstance(t, str) else t.name for t in registry()]
-        return [t for t in names if t in TASKS] or list(TASKS)
+        return [t for t in registry() if not is_libero(t)] or list(TASKS)
     except Exception:
         return list(TASKS)
+
+
+def make_env(task: str, seed: int, max_actions: int):
+    """SO101Env for its own tasks (bit-identical to GRPO), RuaEnv for any other registry task."""
+    global _MODEL_CACHE
+    if task in TASKS:
+        if _MODEL_CACHE is None:
+            _MODEL_CACHE = build_model()
+        return SO101Env(task=task, seed=seed, max_actions=max_actions, model=_MODEL_CACHE)
+    from rua.env import RuaEnv
+
+    return RuaEnv(task, seed=seed, max_actions=max_actions)
 
 
 # ---- episode recording -------------------------------------------------------------------------
@@ -99,6 +111,8 @@ def _r(v: float) -> float:
 
 def scripted_episode(env: SO101Env, rng: random.Random, recovery: bool) -> Recorder:
     rec = Recorder(env)
+    thing = getattr(env, "obj", None)
+    thing = "cube" if thing is None or thing.is_train_cube else thing.label
     cx, cy, cz = env.cube_pos * 100
     if env.task == "reach":
         rec.turn([("move_to", {"x": _r(cx), "y": _r(cy), "z": _r(cz + 5)})])
@@ -117,14 +131,14 @@ def scripted_episode(env: SO101Env, rng: random.Random, recovery: bool) -> Recor
     rec.turn([("close_gripper", {})])
     rec.turn([("move_to", {"x": _r(cx), "y": _r(cy), "z": 8.0})])
     if env.task == "lift":
-        rec.finish("The cube is grasped and lifted.")
+        rec.finish(f"The {thing} is grasped and lifted.")
         return rec
     tx, ty, _ = env.target_pos * 100
     rec.turn([("move_to", {"x": _r(tx), "y": _r(ty), "z": 8.0})])
     rec.turn([("move_to", {"x": _r(tx), "y": _r(ty), "z": 2.5})])
     rec.turn([("open_gripper", {})])
     rec.turn([("move_to", {"x": _r(tx), "y": _r(ty), "z": 6.0})])
-    rec.finish("The cube is on the target and released.")
+    rec.finish(f"The {thing} is on the target and released.")
     return rec
 
 
@@ -188,13 +202,10 @@ _MODEL_CACHE = None  # one compiled MuJoCo model per process
 def _episode(job: tuple) -> dict:
     """Record episode i. Module-level and seeded per episode, so it gives the same row in any process."""
     i, tasks, teacher, model_name, effort, seed0, max_actions, recovery_frac = job
-    global _MODEL_CACHE
-    if _MODEL_CACHE is None:
-        _MODEL_CACHE = build_model()
     seed = SFT_SEED_OFFSET + seed0 + i
     rng = random.Random(seed)
     task = tasks[i % len(tasks)]
-    env = SO101Env(task=task, seed=seed, max_actions=max_actions, model=_MODEL_CACHE)
+    env = make_env(task, seed, max_actions)
     usage = {"input": 0, "cache_read": 0, "output": 0}
     t0 = time.time()
     error = None
