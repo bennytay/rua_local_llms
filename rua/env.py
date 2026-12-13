@@ -21,7 +21,7 @@ import numpy as np  # noqa: E402
 from so101_rl.sim import env as so101_env  # noqa: E402
 from so101_rl.sim.env import GRIPPER_OPEN, LIFT_HEIGHT, TARGET_RADIUS, SO101Env, model_path  # noqa: E402
 
-from .tasks import TASKS, Obj, TaskSpec  # noqa: E402
+from .tasks import BLOCKS, TASKS, Obj, TaskSpec  # noqa: E402
 
 STACK_XY_TOL = 0.015  # m
 STACK_Z_TOL = 0.007  # m
@@ -81,7 +81,8 @@ class RuaEnv(SO101Env):
         self.kind = self.spec.kind
         self.seed = seed
         self.max_actions = max_actions
-        self.model = build_scene(self.spec.objects)
+        self.objects = self._draw_objects()
+        self.model = build_scene(self.objects)
         self.data = mujoco.MjData(self.model)
         self.rng = np.random.default_rng(seed)
         m = self.model
@@ -91,7 +92,7 @@ class RuaEnv(SO101Env):
         self._grip_act = m.actuator("gripper").id
         self._jnt_range = np.array([m.jnt_range[m.joint(j).id] for j in so101_env.ARM_JOINTS])
         self._tcp = m.site("gripperframe").id
-        n = len(self.spec.objects)
+        n = len(self.objects)
         self._obj_body = [m.body(_body_name(i)).id for i in range(n)]
         self._obj_qadr = [m.jnt_qposadr[m.joint(f"{_body_name(i)}_joint").id] for i in range(n)]
         self._obj_geom = [m.geom(_geom_name(i)).id for i in range(n)]
@@ -102,6 +103,18 @@ class RuaEnv(SO101Env):
         self.reset()
 
     # ------------------------------------------------------------------ setup
+    def _draw_objects(self) -> tuple[Obj, ...]:
+        """The task's objects; for place_distractors the target block and 1-3 distractors, drawn
+        from the seed with their own RNG stream (so the layout RNG matches the other tasks)."""
+        colours = self.spec.meta.get("colours")
+        if not colours:
+            return self.spec.objects
+        rng = np.random.default_rng([self.seed, 101])
+        lo, hi = self.spec.meta["n_distractors"]
+        picked = rng.choice(len(colours), size=1 + int(rng.integers(lo, hi + 1)), replace=False)
+        self.target_colour = colours[picked[0]]
+        return tuple(BLOCKS[colours[i]] for i in picked)
+
     def _sample_xy(self) -> np.ndarray:
         r = self.rng.uniform(*self.spec.spawn_r)
         th = self.rng.uniform(*self.spec.spawn_theta)
@@ -113,7 +126,7 @@ class RuaEnv(SO101Env):
         m, d = self.model, self.data
         mujoco.mj_resetData(m, d)
         placed = []
-        for i, o in enumerate(self.spec.objects):
+        for i, o in enumerate(self.objects):
             while True:
                 xy = self._sample_xy()
                 if all(np.linalg.norm(xy - p) > 0.08 for p in placed):
@@ -156,7 +169,7 @@ class RuaEnv(SO101Env):
     # ------------------------------------------------------------ properties
     @property
     def obj(self) -> Obj:
-        return self.spec.objects[0]
+        return self.objects[0]
 
     def obj_pos(self, i: int) -> np.ndarray:
         return self.data.xpos[self._obj_body[i]].copy()
@@ -195,10 +208,12 @@ class RuaEnv(SO101Env):
 
     # ------------------------------------------------------------------ text
     def task_instruction(self) -> str:
+        if hasattr(self, "target_colour"):
+            return self.spec.instruction(self.seed, colour=self.target_colour)
         return self.spec.instruction(self.seed)
 
     def _obj_line(self, i: int) -> str:
-        o = self.spec.objects[i]
+        o = self.objects[i]
         line = f"{o.label} position: {self._fmt(self.obj_pos(i))} cm"
         if not o.is_train_cube and not (o.shape == "box" and o.size == (0.015,) * 3):
             h = 200 * o.half_height
@@ -210,15 +225,28 @@ class RuaEnv(SO101Env):
             f"gripper position: {self._fmt(self.tcp_pos)} cm",
             f"gripper: {'closed' if self.gripper_closed else 'open'}",
         ]
-        lines += [self._obj_line(i) for i in range(len(self.spec.objects))]
+        lines += [self._obj_line(i) for i in self._list_order()]
         if self.spec.has_disc:
             lines.append(f"green target position: {self._fmt(self.target_pos)} cm")
-        if len(self.spec.objects) == 1 and self.obj.is_train_cube:
+        if len(self.objects) == 1 and self.obj.is_train_cube:
             lines.append(f"holding cube: {'yes' if self.is_grasped() else 'no'}")
         else:
             lines.append(f"holding {self.obj.label}: {'yes' if self.is_grasped() else 'no'}")
         lines.append(f"actions remaining: {self.max_actions - self.num_actions}")
         return "\n".join(lines)
+
+    def _list_order(self) -> list[int]:
+        """Objects in the state text. With distractors, sorted by colour name, so the target
+        block's line is not always first (that would give the answer away)."""
+        idx = list(range(len(self.objects)))
+        if hasattr(self, "target_colour"):
+            idx.sort(key=lambda i: self.objects[i].label)
+        return idx
+
+    def other_on_target(self) -> bool:
+        """Any object other than object 0 with its centre inside the disc."""
+        return any(np.linalg.norm(self.obj_pos(i)[:2] - self.target_pos[:2]) < TARGET_RADIUS
+                   for i in range(1, len(self.objects)))
 
     # ---------------------------------------------------------------- reward
     def success(self) -> bool:
@@ -229,10 +257,10 @@ class RuaEnv(SO101Env):
         released = not self.gripper_closed and not self.jaw_contact()
         if self.kind == "place":
             resting = self.cube_pos[2] < self.obj.half_height + 0.005
-            return resting and released and self._place_dist() < TARGET_RADIUS
+            return resting and released and self._place_dist() < TARGET_RADIUS and not self.other_on_target()
         # stack: object 0 rests on object 1, centred within 1.5 cm, released
         base = self.obj_pos(1)
-        want_z = base[2] + self.spec.objects[1].half_height + self.obj.half_height
+        want_z = base[2] + self.objects[1].half_height + self.obj.half_height
         on_top = abs(self.cube_pos[2] - want_z) < STACK_Z_TOL and self._place_dist() < STACK_XY_TOL
         return on_top and released
 

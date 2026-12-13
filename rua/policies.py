@@ -30,7 +30,7 @@ def scripted_actions(env) -> list[tuple[str, dict]]:
         return plan
     t = env.target_pos * 100
     if kind == "stack":
-        base_top = t[2] + env.spec.objects[1].half_height * 100
+        base_top = t[2] + env.objects[1].half_height * 100
         release_z = base_top + 2 * half - (half * 2 - grasp_z) + 0.5
         carry = max(LIFT_Z_CM + half, base_top + 2 * half + 3)
         plan[-1] = mv(cx, cy, carry)
