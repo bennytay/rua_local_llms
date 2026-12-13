@@ -207,7 +207,7 @@ if has data; then
     N_SCRIPTED=$(SWEEP show "$CONFIG" --get teacher_data.scripted_episodes)
     REC=$(SWEEP show "$CONFIG" --get teacher_data.recovery_frac)
     N_CLAUDE=$(SWEEP show "$CONFIG" --get teacher_data.claude_episodes)
-    run "$PY" "$REPO/scripts/make_teacher_data.py" --teacher scripted --n "$N_SCRIPTED" --recovery-frac "$REC" --out "$WORK/data/sft/scripted"
+    [[ -f "$WORK/data/sft/scripted/train.parquet" ]] || run "$PY" "$REPO/scripts/make_teacher_data.py" --teacher scripted --n "$N_SCRIPTED" --recovery-frac "$REC" --out "$WORK/data/sft/scripted"
     PARTS=("$WORK/data/sft/scripted")
     N_LIBERO=$(SWEEP show "$CONFIG" --get teacher_data.libero_episodes 2>/dev/null || echo 0)
     if [[ "${N_LIBERO:-0}" =~ ^[1-9] ]]; then
@@ -215,7 +215,7 @@ if has data; then
       LVENV="$FAST/venv-libero"
       [[ -x "$LVENV/bin/python" ]] || run uv venv -q --python 3.11 "$LVENV"
       run env VIRTUAL_ENV="$LVENV" PATH="$LVENV/bin:$PATH" LIBERO_SKIP_PRO=1 bash "$REPO/scripts/setup_libero.sh"
-      run env MUJOCO_GL=glx "$LVENV/bin/python" "$REPO/scripts/make_libero_data.py" \
+      [[ -f "$WORK/data/sft/libero/train.parquet" ]] || run env MUJOCO_GL=glx "$LVENV/bin/python" "$REPO/scripts/make_libero_data.py" \
         --tasks "$(SWEEP show "$CONFIG" --get teacher_data.libero_tasks)" --n "$N_LIBERO" --out "$WORK/data/sft/libero"
       PARTS+=("$WORK/data/sft/libero")
     fi
