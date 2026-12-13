@@ -36,7 +36,6 @@ TaskRunner = getattr(TaskRunner, "__ray_actor_class__", TaskRunner)
 from verl.utils.device import auto_set_device
 
 from .early_stop import EarlyStop, val_success_by_task
-from .sim.env import TASKS
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +61,7 @@ def so101_batch_metrics(non_tensor_batch: dict) -> dict[str, float]:
     for k in keys:
         vals = np.asarray(non_tensor_batch[k], dtype=np.float64)
         metrics[f"so101_train/{k}"] = float(vals.mean())
-        for task in TASKS:
+        for task in sorted(set(tasks)):
             mask = tasks == task
             if mask.any():
                 metrics[f"so101_train/{task}/{k}"] = float(vals[mask].mean())

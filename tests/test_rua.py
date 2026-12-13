@@ -90,7 +90,7 @@ def test_pressing_without_release_fails(task):
 
 
 def test_doing_nothing_fails():
-    for task in TASKS:
+    for task in resolve("all"):  # SO-101 tasks; LIBERO tasks are not RuaEnv scenes
         assert not RuaEnv(task, 3).success()
 
 
