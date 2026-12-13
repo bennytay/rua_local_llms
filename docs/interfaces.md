@@ -10,12 +10,14 @@ Agreed between the eval, training and real-arm workstreams. Change them here fir
 | split | group | tasks | what changes vs train |
 |---|---|---|---|
 | train | train | reach, lift, place | nothing: identical to `so101_rl.sim.env.SO101Env` (tested) |
+| train | distractor | place_distractors | named coloured block (red/blue/yellow/purple/orange) onto the green disc with 1-3 other blocks; colour, count and one of 3 phrasings drawn per seed; fails if any other block is on the disc; same strict place check |
 | held_out | position | reach_side, lift_side, place_side | objects at 54-72 degrees to the side (train: within 52) |
 | held_out | wording | reach_reworded, lift_reworded, place_reworded | 3 paraphrases each, picked by seed |
 | held_out | skill | stack | red cube onto blue cube, released |
 | held_out | shape | lift/place_cylinder, lift/place_small_block | 2.6 x 4 cm cylinder, 2 cm block |
 
-Scripted expert success, 30 seeds: 97-100% per task except stack (87%). Random: 0% everywhere.
+Scripted expert success, 30 seeds: 97-100% per task except stack (87%); place_distractors 100%
+(60/60). Random: 0% everywhere. `train` now has 4 tasks; GRPO's SO101Env still has the first 3.
 
 `rua.env.make_env(task, seed)` returns a `RuaEnv` (subclass of `SO101Env`): same `move_to`,
 `open_gripper`, `close_gripper`, `describe`, `success`, `reward`. Eval seeds are
