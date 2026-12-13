@@ -33,7 +33,7 @@ from . import verl_parsers  # noqa: F401  registers the rua_lfm2 / rua_functiong
 from .function_gemma import is_function_gemma, tool_result_ids
 from .media import save_episode_video
 from .prompts import TOOL_SCHEMAS, execute_tool
-from .sim.env import SO101Env, build_model
+from .sim.env import SO101Env, build_model, make_env
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
@@ -65,7 +65,7 @@ class SO101AgentLoop(ToolAgentLoop):
         extra_info = kwargs.get("extra_info") or {}
         sim_cfg = extra_info["sim"]
         env = await asyncio.to_thread(
-            SO101Env,
+            make_env,  # SO101Env, or rua's RuaEnv for registry tasks such as place_distractors
             task=sim_cfg["task"],
             seed=int(sim_cfg["seed"]),
             max_actions=int(sim_cfg["max_actions"]),
