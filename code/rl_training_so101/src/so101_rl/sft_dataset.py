@@ -24,6 +24,13 @@ def _decode(v):
     return json.loads(v) if isinstance(v, str | bytes) else v
 
 
+def _whole_render(tokenizer) -> bool:
+    """verl renders each message on its own and concatenates. FunctionGemma's template can't be
+    split that way, and Qwen3.5's refuses a lone message ("No user query found in messages."):
+    for those, render the whole conversation and mask the assistant turns (sft_example)."""
+    return is_function_gemma(tokenizer) or "No user query found" in (getattr(tokenizer, "chat_template", None) or "")
+
+
 class JsonMessagesSFTDataset(MultiTurnSFTDataset):
     def _read_files_and_process(self):
         super()._read_files_and_process()
@@ -37,10 +44,10 @@ class JsonMessagesSFTDataset(MultiTurnSFTDataset):
         return super()._build_messages(example)
 
     def __getitem__(self, item):
-        if not is_function_gemma(self.tokenizer):
+        if not _whole_render(self.tokenizer):
             return super().__getitem__(item)
         if self.pad_mode != "no_padding":
-            raise ValueError("FunctionGemma SFT needs data.pad_mode=no_padding")
+            raise ValueError("whole-conversation SFT (FunctionGemma, Qwen3.5) needs data.pad_mode=no_padding")
         messages = self._build_messages(self.dataframe.iloc[item].to_dict())
         tools = self.tools[item] if self.tools is not None else None
         ids, mask = sft_example(self.tokenizer, messages, tools, **self.apply_chat_template_kwargs)

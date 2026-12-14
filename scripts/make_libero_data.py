@@ -18,7 +18,9 @@ import argparse
 import os
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor
+import json
+import multiprocessing as mp
+import random
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -75,22 +77,31 @@ def main() -> None:
     p.add_argument("--n", type=int, default=2000, help="episodes, spread evenly over the tasks")
     p.add_argument("--seed0", type=int, default=0, help="offset within the SFT seed range (use a new one per batch)")
     p.add_argument("--max-actions", type=int, default=20)
-    p.add_argument("--workers", type=int, default=max(1, min(32, (os.cpu_count() or 2) - 1)))
+    p.add_argument("--workers", type=int, default=max(1, min(20, (os.cpu_count() or 2) - 1)))
     p.add_argument("--val-frac", type=float, default=0.05)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
 
     tasks = resolve(args.tasks)
     per = -(-args.n // len(tasks))
-    # grouped by task, so each worker builds few LIBERO scenes (~8 s each) and reuses them
     jobs = [(k, t, SFT_SEED_OFFSET + args.seed0 + k, args.max_actions)
             for j, t in enumerate(tasks) for k in range(j * per, (j + 1) * per)][: args.n]
-    rows = []
-    with ProcessPoolExecutor(args.workers) as pool:
-        for k, row in enumerate(pool.map(_episode, jobs, chunksize=max(1, min(per, 16))), 1):
+    random.Random(0).shuffle(jobs)  # spread the slow, memory-hungry drawer task over the run
+    args.out.mkdir(parents=True, exist_ok=True)
+    part = args.out / "partial.jsonl"  # resume: episodes already recorded are kept
+    rows = [json.loads(line) for line in open(part)] if part.exists() else []
+    done = {(r["task"], r["seed"]) for r in rows}
+    jobs = [j for j in jobs if (j[1], j[2]) not in done]
+    total = len(jobs) + len(rows)
+    # multiprocessing.Pool, not ProcessPoolExecutor: its max_tasks_per_child deadlocks on Python 3.11.
+    # Recycling workers bounds robosuite's memory growth (32 long-lived workers hit a 125 GB limit).
+    with mp.get_context("spawn").Pool(args.workers, maxtasksperchild=2) as pool, open(part, "a") as f:
+        for row in pool.imap_unordered(_episode, jobs):
             rows.append(row)
-            if k % 20 == 0 or k == len(jobs):
-                print(f"{k}/{len(jobs)} episodes, {sum(r['success'] for r in rows)} successful", flush=True)
+            f.write(json.dumps(row) + "\n")
+            f.flush()
+            if len(rows) % 20 == 0 or len(rows) == total:
+                print(f"{len(rows)}/{total} episodes, {sum(r['success'] for r in rows)} successful", flush=True)
     write(rows, args.out, args.val_frac, None)
 
 
