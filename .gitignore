@@ -20,3 +20,8 @@ code/tensquared/web/node_modules/
 code/tensquared/web/dist/
 *.vllm.log
 external/
+
+# step 4 eval scratch: per-task shards are merged into results/<run>/, logs stay local
+results/_shards*/
+results/sanity_*/
+logs/
