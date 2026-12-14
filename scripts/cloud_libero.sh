@@ -35,6 +35,9 @@ PY
 }
 # Spend guard: whatever happens, save what exists and stop the pod after MAX_MINUTES.
 ( sleep $(( ${MAX_MINUTES:-240} * 60 )); echo "MAX_MINUTES reached"; upload; pod stop ) &
+WD=$!
+# SETUP_ONLY=1: build the venvs and run the sanity check, then exit without touching the pod.
+[ "${SETUP_ONLY:-0}" = 1 ] && trap 'pkill -P $WD; kill $WD' EXIT
 
 nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader; nproc; free -g | sed -n 2p
 ldconfig -p | grep -q "libEGL.so.1" || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libegl1 libgl1 >/dev/null; }
@@ -45,7 +48,11 @@ VIRTUAL_ENV=$ROOT/.venv-libero PATH="$ROOT/.venv-libero/bin:$PATH" bash scripts/
 # Refuse to start unless the scripted expert solves a standard and a PRO task here.
 MUJOCO_GL=glx .venv-libero/bin/python scripts/eval_all.py --models scripted --tasks libero_spatial_0,libero_pro_pos_object_0 \
   --seeds 2 --run-id sanity_cloud | tail -4
-[ "$(grep -c '"success": true' results/sanity_cloud/scripted.jsonl)" = 4 ] || { echo "!! scripted sanity failed"; upload; pod stop; exit 1; }
+if [ "$(grep -c '"success": true' results/sanity_cloud/scripted.jsonl)" != 4 ]; then
+  echo "!! scripted sanity failed"; [ "${SETUP_ONLY:-0}" = 1 ] && exit 1
+  upload; pod stop; exit 1
+fi
+[ "${SETUP_ONLY:-0}" = 1 ] && { echo SETUP_OK; exit 0; }
 
 MODELS=()
 for m in "$@"; do
