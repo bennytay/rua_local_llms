@@ -1,0 +1,38 @@
+{
+  "rua-qwen2.5-1.5b-sft": {
+    "train": {
+      "episodes": 15,
+      "success": 1.0,
+      "time_per_turn_p50_s": 0.4707,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "rua-lfm2.5-1.2b-sft": {
+    "train": {
+      "episodes": 15,
+      "success": 1.0,
+      "time_per_turn_p50_s": 0.19669999999999999,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "rua-qwen3.5-0.8b-sft": {
+    "train": {
+      "episodes": 15,
+      "success": 1.0,
+      "time_per_turn_p50_s": 0.3247,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "rua-functiongemma-270m-sft": {
+    "train": {
+      "episodes": 15,
+      "success": 1.0,
+      "time_per_turn_p50_s": 0.06825,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  }
+}

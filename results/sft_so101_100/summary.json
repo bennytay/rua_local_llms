@@ -1,0 +1,20 @@
+{
+  "rua-qwen3.5-0.8b-sft": {
+    "train": {
+      "episodes": 300,
+      "success": 0.9966666666666667,
+      "time_per_turn_p50_s": 0.6707,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  },
+  "rua-functiongemma-270m-sft": {
+    "train": {
+      "episodes": 300,
+      "success": 0.9833333333333333,
+      "time_per_turn_p50_s": 0.098,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  }
+}
