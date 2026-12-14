@@ -6,8 +6,10 @@ tasks: [reach, lift, place, place_distractors]  # GRPO tasks (the eval harness o
                                       # SFT data uses rua.tasks.train_tasks(), the same 4
 max_actions: 20
 
-teacher_data:                         # scripts/make_teacher_data.py, made once and shared
-  scripted_episodes: 3000
+teacher_data:                         # made once and shared by every model on the box
+  scripted_episodes: 1600             # SO-101 (scripts/make_teacher_data.py): ~1,550 kept, ~44% of the mix
+  libero_episodes: 2000               # LIBERO (scripts/make_libero_data.py, own py3.11 venv): 100 per task; 0 = SO-101 only
+  libero_tasks: libero_spatial,libero_object
   recovery_frac: 0.25
   claude_episodes: 0                  # set e.g. 300 to mix in Claude episodes (needs an API key)
   claude_model: claude-opus-5-5

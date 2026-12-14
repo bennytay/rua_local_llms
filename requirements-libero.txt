@@ -11,6 +11,7 @@ scipy
 matplotlib
 pyyaml
 openai>=1.40
-pandas
-pyarrow
+pandas<3
+pyarrow<21  # pyarrow >= 21 needs numpy 2; LIBERO pins numpy<2
 huggingface_hub
+future  # LIBERO imports it
