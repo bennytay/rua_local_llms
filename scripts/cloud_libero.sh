@@ -12,6 +12,12 @@ cd "$(dirname "$0")/.."
 ROOT=$PWD
 DATASET=${DATASET:-bennytay07/rua-evals-sft-libero}
 export PATH="$HOME/.local/bin:$PATH" HF_TOKEN
+# RunPod points the uv and Hugging Face caches at the small /workspace volume; a vLLM install fills it.
+export UV_CACHE_DIR=/root/.cache/uv HF_HOME=/root/.cache/huggingface
+# The container sees every host core; without this each sim process starts hundreds of BLAS threads.
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMBA_NUM_THREADS=2
+rm -rf /workspace/.cache
+mkdir -p results/sft_libero_50 results/sft_libero_pro_pos_50 logs
 pod() { [ -n "${RUNPOD_POD_ID:-}" ] && command -v runpodctl >/dev/null && { runpodctl pod "$1" "$RUNPOD_POD_ID" || runpodctl "${1/delete/remove}" pod "$RUNPOD_POD_ID"; }; }
 upload() {
   mkdir -p /workspace/keep && cp -r results/sft_libero_50 results/sft_libero_pro_pos_50 logs /workspace/keep/ 2>/dev/null
@@ -20,8 +26,10 @@ import sys
 from huggingface_hub import HfApi
 api = HfApi(); repo = sys.argv[1]
 api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+import os
 for d in ("results/sft_libero_50", "results/sft_libero_pro_pos_50", "logs"):
-    api.upload_folder(repo_id=repo, repo_type="dataset", folder_path=d, path_in_repo=d)
+    if os.path.isdir(d) and os.listdir(d):
+        api.upload_folder(repo_id=repo, repo_type="dataset", folder_path=d, path_in_repo=d)
 print("uploaded to", repo)
 PY
 }
