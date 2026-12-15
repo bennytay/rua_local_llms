@@ -138,7 +138,8 @@ def test_dry_run_real_driver_writes_nothing():
     steps = [r for r in rows if r["event"] == "step"]
     tools = [r["content"] for r in rows if r["event"] == "message" and r["role"] == "tool"]
     first_user = next(r["content"] for r in rows if r["event"] == "message" and r["role"] == "user")
-    assert "red cube position: (x=18." in first_user or "red cube position: (x=17.9" in first_user, first_user
+    # The block is 18 cm in front of the pan axis; the model's frame starts 3.88 cm behind it.
+    assert "red cube position: (x=21.9" in first_user or "red cube position: (x=21.8" in first_user, first_user
     assert "green target position:" in first_user
     assert any("holding cube: yes" in t for t in tools)
     assert len(steps) > 50 and all(min(r["tip_cm"][2], 99) >= 0.3 - 1e-6 for r in steps)
@@ -166,6 +167,18 @@ def test_height_offset_round_trip():
     assert abs(g.fingertip_cm(q)[2] - 0.5) < 1e-6                        # fingertips 5 mm above the table
     # The same joint angles without the correction would put the real fingertips 1.8 cm higher than reported.
     assert abs(SafetyGuard(SafetyLimits(), hz=20).fingertip_cm(q)[2] - (0.5 - 1.8)) < 1e-6
+
+
+def test_model_frame_round_trip():
+    """move_to points (training frame) -> robot grip site -> the gripper position the model reads back."""
+    from tensquared.policies.llm_tools import ModelFrame
+    for lat in (0.0, 1.18):
+        f = ModelFrame({"tcp_lateral_cm": lat})
+        for t in ([0.25, 0.0, 0.015], [0.20, 0.10, 0.03], [0.16, -0.12, 0.08]):
+            g = f.grip_target(t)
+            assert np.allclose(f.gripper(g), t, atol=1e-6), (t, g, f.gripper(g))
+    g = ModelFrame().grip_target([0.25, 0.0, 0.015])
+    assert np.allclose(g, [0.2112, 0.0, 0.0209], atol=1e-6), g       # 3.88 cm forward, 0.59 cm up
 
 
 if __name__ == "__main__":
