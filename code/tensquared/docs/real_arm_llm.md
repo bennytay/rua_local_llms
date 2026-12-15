@@ -26,17 +26,46 @@ the sim. What differs:
 
 - **Wiring.** The SO-100's joint 3 cable can work loose. The tracking check stops a run if a joint
   stops following, but check that cable before a live run.
-- **Height.** The shoulder axis and jaw length differ by a few mm between the SO-100, the SO-101
-  and the sim's simplified arm (the sim puts the shoulder axis 10 cm up; the real arms are closer
-  to 12 cm). Top-down, all of this shows up as one height error. Measure it once after calibrating:
+- **Height.** tensquared's simplified arm is shorter than the real one: shoulder_lift axis 10.0 cm
+  up (SO-101 CAD: 11.66 cm) and 10.5 cm from wrist_flex to the fingertips (SO-101 CAD: 16.3 cm).
+  Top-down, all of this shows up as one height error, about **-4.2 cm** on an SO-101 (the real
+  fingertips sit lower than the model says). Measure it once after calibrating:
   `.venv/bin/python -m tensquared.cli robot-touch-table`. Torque goes off; rest the fingertips on
   the table three times, pressing Enter each time. The offset goes to `safety.json`
-  (`z_offset_cm`) and corrects every height on the real arm.
+  (`z_offset_cm`) and corrects every height on the real arm. A live run refuses to start until
+  it has been measured, since without it the jaws would go about 4 cm into the table.
 - **Joint ranges.** The SO-100 has slightly less range on some joints. Calibration records the real
   range and commands are clamped to it.
 - **Leader gearing.** Only the SO-101 leader arm has mixed gear ratios. It doesn't matter here.
 
 The camera calibration measures from the pan axis, so it doesn't depend on which arm you have.
+
+## The model's frame vs the robot frame
+
+The model was trained in `rl_training_so101`'s simulator (MuJoCo Menagerie `robotstudio_so101`),
+whose origin is **3.88 cm behind the shoulder_pan axis** (`so101.xml`: the shoulder body sits at
+x = 0.0388353 m from the base origin), table at z = 0. Its "gripper position" is the
+`gripperframe` site, 0.41 cm above the fixed jaw's tip. Everything on tensquared's side (its sim,
+the real-arm FK/IK, the safety box and camera perception) measures from the pan axis, with a grip
+site 1.0 cm above the fingertips.
+
+`LLMToolPolicy` converts at the text boundary (`llm_tools.MODEL_FRAME`, class `ModelFrame`):
+
+| | model frame = robot frame + |
+|---|---|
+| block, target | (3.88, 0, 0) cm |
+| gripper position | (3.88, 0, 0) cm, and 0.59 cm lower (same fingertip height) |
+| move_to(x, y, z) | the inverse: 3.88 cm back, 0.59 cm up, then the safety box, IK and height offset |
+
+So "red cube at x = 21.9" means 18 cm in front of the pan axis, as in training. The same applies in
+tensquared's sim. To override on the real arm, add `"llm_frame": {"offset_cm": [3.88, 0, 0],
+"tcp_z_cm": -0.59, "tcp_lateral_cm": 0}` to `workspace/robot/config.json`. `perception_tool check`
+still prints robot-frame positions (from the pan axis), for checking with a ruler.
+
+`python scripts/check_model_frame.py` (repo root; needs mujoco and the fetched Menagerie model)
+checks it: for training targets, the point between the jaws on an arm with the SO-101's CAD
+geometry driven by this path lands within 0.13 cm of where the training arm puts it (with
+`tcp_lateral_cm` 1.18), within 1.2 cm with the default 0, and 3.9 cm off with no transform.
 
 ## Mac steps: test perception with your camera (no arm needed)
 
@@ -122,6 +151,19 @@ teleop too), not only the LLM controller. It never applies in simulation, so sim
 training.
 
 ## Known gaps
+
+- **Sideways jaw offset (up to 1.2 cm).** On the SO-101 the point between the jaws sits 1.2 cm off
+  the wrist_roll axis (one jaw is fixed). tensquared's arm has centred jaws, so the real jaw centre
+  misses sideways by up to 1.2 cm, in a direction set by the wrist roll. If a live move_to over a
+  marked point shows a constant sideways miss, set `tcp_lateral_cm` (positive = to the arm's left).
+- **Far, high targets.** The training IK tilts the hand when a strictly top-down pose can't reach
+  (e.g. 24 cm out at 8 cm up); tensquared's IK only does top-down and stops short along the line
+  from the shoulder (the model is told "not fully reachable").
+- **Calibration pose.** tensquared's joint zero is "each link straight up". The SO-101's upper arm
+  is bent, so its axis-to-axis line doesn't follow the part (14 degrees off the link's frame in
+  the CAD). Calibrate with the shoulder_lift-to-elbow axis line vertical; a reference that is off
+  by that much moves the reach by up to ~3 cm (`robot-touch-table` shows it as spread between
+  touches at different distances).
 
 - Positions assume the block rests on the table. A block on top of something reads low.
 - While the block is held, it is reported between the jaws (the camera can't see it well then).

@@ -43,6 +43,54 @@ from .base import Policy, PolicyBackend
 SUBMODULE = Path(__file__).resolve().parents[2] / "external" / "RL_training_SO101"
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 
+# The model's frame vs tensquared's robot frame.
+# The model was trained in rl_training_so101's SO101Env (MuJoCo Menagerie `robotstudio_so101`, pinned in
+# scripts/fetch_assets.sh). Its origin is the base mesh origin, 3.88 cm BEHIND the shoulder_pan axis
+# (so101.xml: <body name="shoulder" pos="0.0388353 0 0.0624">), table at z = 0, and its "gripper position"
+# is the `gripperframe` site, 0.41 cm above the fixed jaw's tip. tensquared's frame (its sim, the real-arm
+# FK/IK and camera perception) has its origin ON the pan axis, table at z = 0, and its grip site 1.0 cm
+# above the fingertips. So one physical point reads 3.88 cm further forward to the model, and the gripper
+# reads 0.59 cm lower. Both axes point the same way (x forward, y left, z up); no rotation.
+#   offset_cm       model point = robot point + offset (objects, targets, the gripper)
+#   tcp_z_cm        model gripper point minus tensquared's grip site, same fingertip height
+#   tcp_lateral_cm  sideways offset of the model's gripper point from the arm's radial plane, to the
+#                   left of the arm's pointing direction. The Menagerie arm's gripperframe sits 1.18 cm
+#                   off it (the jaws are asymmetric); tensquared's arm has centred jaws, so 0 here. On the
+#                   real arm set it from a measured sideways miss (robot config.json "llm_frame").
+MODEL_FRAME = {"offset_cm": [3.88, 0.0, 0.0], "tcp_z_cm": -0.59, "tcp_lateral_cm": 0.0}
+
+
+class ModelFrame:
+    """Converts between tensquared's robot frame (m) and the frame the model was trained in (m)."""
+
+    def __init__(self, cfg: dict | None = None):
+        cfg = {**MODEL_FRAME, **(cfg or {})}
+        self.off = np.asarray(cfg["offset_cm"], float) / 100
+        self.tcp = np.array([0.0, 0.0, float(cfg["tcp_z_cm"]) / 100])
+        self.lat = float(cfg["tcp_lateral_cm"]) / 100
+
+    def _side(self, g) -> np.ndarray:
+        phi = math.atan2(g[1], g[0])
+        return self.lat * np.array([-math.sin(phi), math.cos(phi), 0.0])
+
+    def point(self, p) -> np.ndarray:
+        """An object or target position, robot frame -> model frame."""
+        return np.asarray(p, float) + self.off
+
+    def gripper(self, g) -> np.ndarray:
+        """tensquared's grip site (robot frame) -> the model's gripper point."""
+        g = np.asarray(g, float)
+        return g + self._side(g) + self.tcp + self.off
+
+    def grip_target(self, p) -> np.ndarray:
+        """A move_to point (model frame) -> the grip site to send to tensquared's IK (robot frame)."""
+        q = np.asarray(p, float) - self.off - self.tcp
+        g = q.copy()
+        for _ in range(4):                     # the side offset depends on the direction; converges fast
+            g = q - self._side(g)
+        return g
+
+
 DEFAULTS = {
     "mode": "openai",                 # openai | local | scripted
     "url": "http://localhost:8000/v1",
@@ -51,6 +99,7 @@ DEFAULTS = {
     "max_actions": 20,                # tool-call budget per episode (as in training)
     "max_tokens": 256,
     "settle_s": 0.3,                  # hold after each motion before reporting the state
+    "frame": dict(MODEL_FRAME),       # training frame vs robot frame, see MODEL_FRAME
 }
 
 
@@ -135,14 +184,14 @@ class ScriptedClient:
 
     def __call__(self, messages: list[dict], tools: list[dict]) -> str:
         if self.plan is None:
-            cx, cy, cz = (self.p.obj_pos() * 100).tolist()
+            cx, cy, cz = (self.p.frame.point(self.p.obj_pos()) * 100).tolist()
             call = lambda x, y, z: ("move_to", {"x": round(x, 1), "y": round(y, 1), "z": round(z, 1)})
             if self.p.cfg["llm_task"] == "reach":
                 self.plan = [call(cx, cy, cz + 5)]
             else:
                 self.plan = [call(cx, cy, self.HOVER), call(cx, cy, self.GRASP), ("close_gripper", {}), call(cx, cy, self.LIFT)]
                 if self.p.cfg["llm_task"] == "place":
-                    tx, ty, _ = (self.p.target_pos() * 100).tolist()
+                    tx, ty, _ = (self.p.frame.point(self.p.target_pos()) * 100).tolist()
                     self.plan += [call(tx, ty, self.LIFT), call(tx, ty, self.GRASP + 1), ("open_gripper", {}),
                                   call(tx, ty, self.HOVER)]
         turn, self.plan = self.plan[:4], self.plan[4:]
@@ -158,6 +207,7 @@ class LLMToolPolicy(Policy):
     def __init__(self, cfg: dict[str, Any], hz: int, safety=None):
         self.cfg, self.hz = cfg, hz
         self.safety = safety          # hardware.safety.SafetyGuard on the real arm, None in sim
+        self.frame = ModelFrame(cfg.get("frame"))
         self.prompts = _prompts()
         mode = cfg["mode"]
         if mode == "openai":
@@ -215,11 +265,12 @@ class LLMToolPolicy(Policy):
     def describe(self) -> str:
         from ..sim.goals import holding
         closed = self.cmd is not None and self.cmd[5] < 0.5
-        lines = [f"gripper position: {self._fmt(self.s['grip_pos'])} cm",
+        f = self.frame                  # every position in the frame the model was trained in
+        lines = [f"gripper position: {self._fmt(f.gripper(self.s['grip_pos']))} cm",
                  f"gripper: {'closed' if closed else 'open'}",
-                 f"red cube position: {self._fmt(self.obj_pos())} cm"]
+                 f"red cube position: {self._fmt(f.point(self.obj_pos()))} cm"]
         if self.cfg["llm_task"] == "place":
-            lines.append(f"green target position: {self._fmt(self.target_pos())} cm")
+            lines.append(f"green target position: {self._fmt(f.point(self.target_pos()))} cm")
         held = self.s["holding"] if "holding" in self.s else holding(self.s, self._goal_names()[0])
         lines.append(f"holding cube: {'yes' if held else 'no'}")
         lines.append(f"actions remaining: {self.cfg['max_actions'] - self.n_actions}")
@@ -279,19 +330,20 @@ class LLMToolPolicy(Policy):
         self.n_actions += 1
         grip = float(self.cmd[5])
         if name == "move_to":
-            cm = np.clip(req, [-10.0, -35.0, 0.0], [40.0, 35.0, 30.0])     # the RL env's workspace limits
+            cm = np.clip(req, [-10.0, -35.0, 0.0], [40.0, 35.0, 30.0])     # the RL env's workspace limits (model frame)
+            p = self.frame.grip_target(cm / 100)                            # -> tensquared grip site, robot frame
             safe_note = False
             if self.safety is not None:                                     # real arm: safe workspace box
-                cm, why = self.safety.clamp_target(cm)
-                safe_note = bool(why)
-            p = cm / 100
+                pc, why = self.safety.clamp_target(p * 100)
+                p, safe_note = pc / 100, bool(why)
             # The model doesn't control the wrist: keep the jaws square to a yaw-0 cube, as in training.
             roll = robot.roll_for_yaw(math.atan2(p[1], p[0]), 0.0, math.pi / 2)
             q, err = self._reachable(p if self.safety is None else self.safety.ik_target(p), roll)
             notes = []
-            if not np.allclose(req, cm):
+            shown = self.frame.gripper(p)                                   # what was kept, in the model's frame
+            if not np.allclose(req, cm) or safe_note:
                 where = "the safe workspace" if safe_note else "the workspace"
-                notes.append(f"Requested point was outside {where} and was clamped to {self._fmt(p)} cm.")
+                notes.append(f"Requested point was outside {where} and was clamped to {self._fmt(shown)} cm.")
             if err > 0.01:
                 notes.append(f"Target not fully reachable; closest point is {err * 100:.1f} cm away.")
             self.note = "\n".join(notes)
