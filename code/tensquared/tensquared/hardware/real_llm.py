@@ -12,7 +12,10 @@ A live run needs --real 1, a calibrated follower arm and calibrated perception, 
 ahead: every real-arm run needs their approval.
 
 The state dict handed to the policy has the same keys as the simulator's privileged state, so the
-model reads exactly the text it reads in sim (LLMToolPolicy.describe):
+model reads exactly the text it reads in sim (LLMToolPolicy.describe). Everything here is in
+tensquared's robot frame (origin on the pan axis); the policy converts to and from the frame the model
+was trained in (llm_tools.MODEL_FRAME: 3.88 cm further forward), overridable with "llm_frame" in
+workspace/robot/config.json:
   grip_pos   forward kinematics of the measured (or, in a dry run, commanded) joints
   objects    {"block": {"pos"}} from perception; while held, the point between the jaws
   fixtures   {"target": {"pos"}} from perception
@@ -117,6 +120,11 @@ def run(emit: Emit, llm_task: str = "place", seconds: float = 90.0, dry_run: boo
     perceiver = Perceiver(pcfg)
     limits = SafetyLimits.load()
     rcfg = load_config()
+    if not dry_run and limits.z_offset_cm == 0.0:
+        # tensquared's simplified arm puts the fingertips about 4 cm higher than an SO-101 really has them
+        # (shoulder 10.0 vs 11.66 cm up, wrist-to-fingertip 10.5 vs 16.3 cm), so an unmeasured offset
+        # drives the jaws into the table.
+        raise RuntimeError("Measure the height offset first: cli robot-touch-table (expect about -4 cm on an SO-101)")
 
     if arm is None:
         if no_arm:
@@ -137,6 +145,7 @@ def run(emit: Emit, llm_task: str = "place", seconds: float = 90.0, dry_run: boo
     cfg["url"] = url or os.environ.get("TENSQUARED_LLM_URL", cfg["url"])
     cfg["model"] = model or os.environ.get("TENSQUARED_LLM_MODEL", cfg["model"])
     cfg["mode"] = mode or os.environ.get("TENSQUARED_LLM_MODE", cfg["mode"])
+    cfg["frame"] = {**cfg["frame"], **(rcfg.get("llm_frame") or {})}
     policy = LLMToolPolicy(cfg, hz, safety=arm.guard)
     scene = RealScene(perceiver, virtual or dry_run, arm.guard)
 
@@ -151,7 +160,7 @@ def run(emit: Emit, llm_task: str = "place", seconds: float = 90.0, dry_run: boo
 
     label = f"{'Dry run' if dry_run else 'LIVE'}: LLM controller ({llm_task}) on the {'virtual' if virtual else 'real'} arm"
     emit({"type": "log", "msg": label + (" · torque off, nothing is sent to the motors" if dry_run else "")})
-    write({"event": "start", "dry_run": dry_run, "virtual_arm": virtual, "llm": {k: cfg[k] for k in ("mode", "url", "model", "llm_task")},
+    write({"event": "start", "dry_run": dry_run, "virtual_arm": virtual, "llm": {k: cfg[k] for k in ("mode", "url", "model", "llm_task", "frame")},
            "limits": limits.__dict__, "perception_rms_cm": pcfg.calib_rms_cm})
 
     if not virtual:
@@ -267,7 +276,7 @@ def touch_table(emit: Emit, touches: int = 3, ask=input) -> float:
         arm.close()
     offset = -float(np.mean(zs))
     spread = float(np.ptp(zs))
-    if abs(offset) > 5 or spread > 1.5:
+    if abs(offset) > 7 or spread > 1.5:            # an SO-101 should measure about -4.2 cm
         raise RuntimeError(f"Offset {offset:.2f} cm, spread {spread:.2f} cm between touches: too large. Check the "
                            "calibration's reference pose and joint signs (digital twin), then try again.")
     lim = SafetyLimits.load()
