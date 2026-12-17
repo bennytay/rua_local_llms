@@ -186,7 +186,11 @@ def make_baseline(name: str, env, seed: int) -> PlanPolicy:
         if is_libero(env.task):
             from .libero_expert import libero_expert_actions
 
-            return PlanPolicy(lambda: libero_expert_actions(env))
+            # RUA_EXPERT_VERIFY=0: the expert's first candidate plan only, with no trial runs in the sim.
+            import os
+
+            verify = os.environ.get("RUA_EXPERT_VERIFY", "1") != "0"
+            return PlanPolicy(lambda: libero_expert_actions(env, verify=verify))
         return PlanPolicy(lambda: scripted_actions(env))
     if name == "random":
         return PlanPolicy(lambda: RandomPolicy(seed).actions())

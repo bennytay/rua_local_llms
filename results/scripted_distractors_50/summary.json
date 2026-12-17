@@ -1,0 +1,11 @@
+{
+  "scripted": {
+    "train": {
+      "episodes": 50,
+      "success": 0.94,
+      "time_per_turn_p50_s": null,
+      "format_errors_per_ep": 0.0,
+      "errors": 0
+    }
+  }
+}
