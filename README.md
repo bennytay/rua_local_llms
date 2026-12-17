@@ -67,6 +67,7 @@ Evaluate the released models on the SO-101 tasks (needs an NVIDIA GPU and `vllm`
 
 ```bash
 pip install -r requirements-eval.txt
+bash code/rl_training_so101/scripts/fetch_assets.sh   # SO-101 arm model
 M=bennytay07/rua-qwen3.5-0.8b-sft,bennytay07/rua-qwen2.5-1.5b-sft,bennytay07/rua-lfm2.5-1.2b-sft,bennytay07/rua-functiongemma-270m-sft
 python scripts/eval_all.py --models $M --serve vllm --tasks reach,lift,place --seeds 100 \
   --run-id my_so101 --vllm-arg=--language-model-only
