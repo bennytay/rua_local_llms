@@ -34,7 +34,7 @@ PY
   then
     for kind in bddl_files init_files; do
       for suite in libero_spatial_swap libero_object_swap; do
-        src=$(find "$TMP" -type d -path "*$kind/$suite" | head -1)
+        src=$(find "$TMP" -type d -path "*$kind/$suite" -not -path "*/.cache/*" | head -1)
         if [ -n "$src" ]; then mkdir -p "$B/$kind/$suite" && cp -r "$src"/. "$B/$kind/$suite/"; fi
       done
     done
